@@ -20,6 +20,7 @@ Lua SDK is unchanged.
 | Contacts: **PCES** badge | Repeaters and rooms advertising PCES (feature 1 `0xC5xx`, bit 1). |
 | Contacts: **PCES 72** badge (filled; the accepted route's score) | Contacts whose stored route is the one PCES installed. It goes when MeshCore learns a different path, or on Restore / Reset path. |
 | Contacts filter: **PCES servers** | Only those, plus your saved server even if its station sends no marker. |
+| When a new server is found | A toast, "PCES server found: <name>", and its own chime (on the T-Deck, a five-note G6 C7 G6 C7 E7 "ping"; other boards play the mention trill). Played once per server, the first time its PCES marker is heard; it honours the Sound switch and Do Not Disturb. |
 | In the background | Asks a PCES server for the best path to itself when its advert arrives (see below). |
 
 ## The best-path test

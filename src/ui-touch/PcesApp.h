@@ -171,6 +171,9 @@ struct PcesState {
   bool     server_info_ok;               // its name/type are stored with it
   uint32_t seen_feat1_gen, marks_saved_ms;
   bool     marks_dirty;
+  // PCES servers already announced ("found" sound + toast once per server, ever).
+  uint8_t  known_srv[16][4];
+  uint8_t  n_known_srv;
   bool     bench_discovering;            // finding the default path first (flooded discovery)
   uint32_t bench_disc_deadline;
   char     bench_msg[120];               // why a benchmark did not start, or what it is doing
@@ -362,6 +365,25 @@ void pcesSaveMarks() {
   touchPrefsSetPcesBlob("pces_mk", b.n ? &b : nullptr, b.n ? sizeof b : 0);
 #endif
 }
+// Note every PCES server in the marker cache; announce the ones not seen before.
+void pcesNoteServers(bool announce) {
+  uint8_t pub4[16][4]; uint16_t f[16];
+  const int n = the_mesh.uiFeat1Markers(pub4, f, 16);
+  for (int i = 0; i < n; ++i) {
+    if (!PP::answersPces(f[i])) continue;
+    bool known = false;
+    for (int k = 0; k < s_pces->n_known_srv; ++k) if (memcmp(s_pces->known_srv[k], pub4[i], 4) == 0) known = true;
+    if (known) continue;
+    if (s_pces->n_known_srv < 16) memcpy(s_pces->known_srv[s_pces->n_known_srv++], pub4[i], 4);
+    if (!announce || !g_lv.task) continue;
+    ContactInfo* c = the_mesh.lookupContactByPubKey(pub4[i], 4);
+    char msg[80];
+    snprintf(msg, sizeof msg, TR("PCES server found: %s"), c ? pcesName(*c) : TR("(not in contacts)"));
+    g_lv.task->showAlert(msg, 2600);
+    if (!g_lv.task->isBuzzerQuiet() && !dndActive()) uiPlayPcesFound();   // Sound switch and DND honoured
+  }
+}
+
 void pcesLoadState() {
   if (s_pces->state_loaded) return;
   s_pces->state_loaded = true;
@@ -383,6 +405,7 @@ void pcesLoadState() {
     for (int i = 0; i < m.n; ++i) the_mesh.uiSeedFeat1(m.pub4[i], m.f[i]);
 #endif
   s_pces->seen_feat1_gen = the_mesh.feat1Generation();
+  pcesNoteServers(false);   // servers known before the reboot are not "found" again
   // The saved server missing from contacts after the reboot: put it back now, not only
   // when the PCES page is opened, so Contacts and its filter show it.
   if (s_pces->server_saved && !pcesServer()) pcesReaddSavedServer();
@@ -951,6 +974,7 @@ void pcesTimerCb(lv_timer_t*) {
   if (the_mesh.feat1Generation() != s_pces->seen_feat1_gen) {
     s_pces->seen_feat1_gen = the_mesh.feat1Generation();
     pcesBadgesChanged();
+    pcesNoteServers(true);   // a new PCES server: toast + its own chime
     s_pces->marks_dirty = true;
     if (s_pces->open) s_pces->dirty = true;
   }
@@ -1487,10 +1511,10 @@ void pcesRenderMain() {
     setInfoRow(card, TR("Target"), TR("None"));
   }
   setButton(card, UI_ICON_USER, t ? "Change target" : "Choose target", pcesPickTargetCb);
-  if (t && (pcesIsRelay(*t) || (pcesHasPath(*t) && (t->out_path_len & 63) > 0)))
-    setButton(card, UI_ICON_ACTIVITY, s_pces->trace_tag ? "Tracing..." : "Trace route", pcesTraceCb);
   if (running && s_pces->run != PRUN_AUTO) setButton(card, UI_ICON_X, "Stop", pcesStopCb, nullptr, SET_DANGER);
   else setButton(card, UI_ICON_ROUTE, "Find Best Route", pcesStartCb, nullptr, (t && !running) ? SET_PRIMARY : SET_NORMAL);
+  if (t && (pcesIsRelay(*t) || (pcesHasPath(*t) && (t->out_path_len & 63) > 0)))
+    setButton(card, UI_ICON_ACTIVITY, s_pces->trace_tag ? "Tracing..." : "Trace route", pcesTraceCb);
   if (running && s_pces->run == PRUN_AUTO)
     pcesText(card, TR("Asking a PCES server for the path to it (its advert just arrived)..."), &g_font_12, COLOR_SUB);
   for (int i = 0; i < s_pces->n_log; ++i)

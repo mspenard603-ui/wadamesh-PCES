@@ -2361,6 +2361,7 @@ static bool tdeckPlayWavFile(const char* prefpath, int vol) {
 
 // The chime body: install I2S, play the notes, uninstall. ~300 ms of blocking
 // i2s_write + driver setup/teardown — run on its own throwaway task (below).
+static constexpr int kSndPcesFound = 100;   // not a user slot: no WAV, its own built-in chime
 static void tdeckNotifyTaskFn(void* arg) {
   (void)arg;
   const int v = s_notify_vol;
@@ -2369,7 +2370,13 @@ static void tdeckNotifyTaskFn(void* arg) {
   // off this short-lived task.
   bool played = (s_notify_path[0] && tdeckPlayWavFile(s_notify_path, v));
   if (!played && tdeckAudioInstall()) {         // built-in chime fallback (distinct per slot)
-    if (s_notify_slot == TOUCH_SND_MEN) {        // @-mention: bright 3-note rising arpeggio
+    if (s_notify_slot == kSndPcesFound) {        // PCES server found: a "ping-ping" and a rise
+      tdeckPlayToneRaw(1568, 60,  v);            // G6
+      tdeckPlayToneRaw(2093, 60,  v);            // C7
+      tdeckPlayToneRaw(1568, 60,  v);            // G6
+      tdeckPlayToneRaw(2093, 60,  v);            // C7
+      tdeckPlayToneRaw(2637, 180, v);            // E7
+    } else if (s_notify_slot == TOUCH_SND_MEN) { // @-mention: bright 3-note rising arpeggio
       tdeckPlayToneRaw(1318, 70,  v);            // E6
       tdeckPlayToneRaw(1760, 70,  v);            // A6
       tdeckPlayToneRaw(2349, 130, v);            // D7
@@ -2396,7 +2403,8 @@ static void tdeckPlayNotifySlot(int slot) {
   if (s_notify_playing) return;           // already chiming — don't stack tasks/I2S
   s_notify_slot = slot;
   s_notify_vol = (int)touchPrefsGetSoundVolume() * 130;   // 0..100 -> 0..13000 amplitude
-  touchPrefsGetSoundFile(slot, s_notify_path, sizeof s_notify_path);   // resolve here, not in the task
+  if (slot == kSndPcesFound) s_notify_path[0] = 0;   // built-in only
+  else touchPrefsGetSoundFile(slot, s_notify_path, sizeof s_notify_path);   // resolve here, not in the task
   s_notify_playing = true;
   // bigger stack than the tone-only chime: WAV path uses a File handle + buffers.
   if (xTaskCreate(tdeckNotifyTaskFn, "notify", 8192, nullptr, 3, nullptr) != pdPASS) {
@@ -2796,6 +2804,9 @@ static inline void uiPlaySlot(int slot) {
 #if CAP_LUA_AUDIO
   if (luaAudioActive()) return;
 #endif
+#if !defined(HAS_TDECK_GT911)
+  if (slot == 100) slot = TOUCH_SND_MEN;   // PCES server found: its own chime on the T-Deck, the trill elsewhere
+#endif
 #if defined(HAS_TDECK_GT911)
   tdeckPlayNotifySlot(slot);
 #elif defined(HAS_TDECK_MAX)
@@ -2815,6 +2826,7 @@ static inline void uiPlaySlot(int slot) {
 }
 // Notification chimes. uiPlayNotify = generic message slot; uiPlayMention = @-mention slot.
 static inline void uiPlayNotify()  { uiPlaySlot(TOUCH_SND_MSG); }
+static inline void uiPlayPcesFound() { uiPlaySlot(100); }   // PcesApp.h: a new PCES server
 static inline void uiPlayMention() { uiPlaySlot(TOUCH_SND_MEN); }
 // Preview an arbitrary WAV file (not yet saved to a slot) -- used by the
 // sound picker's "play" button before the user commits to a choice.
