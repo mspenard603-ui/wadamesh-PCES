@@ -51043,6 +51043,7 @@ static void refreshContactsList() {
     bool     has_dir;
     bool     has_gps;
     bool     is_fav;
+    bool     is_pces;      // a PCES server (advertised, or the saved one): kept near the top
     bool     is_blocked;   // on the ignore list -> red person icon
     uint8_t  out_path_len; // route we know to them (OUT_PATH_UNKNOWN = none yet)
     uint32_t last_heard;
@@ -51114,11 +51115,15 @@ static void refreshContactsList() {
     // Shared predicate (category filter incl. "has location" + name search) so
     // the rendered list and the multi-select "Select all" apply IDENTICAL rules.
     if (!ctPassesFilter(c, is_fav, fav_count, have_search ? search_lc : nullptr)) continue;
+    // A PCES server always shows (PcesApp.h): an infrastructure node that adverts rarely,
+    // or whose clock is off, otherwise sank past the 128-row cut and looked missing.
+    const bool is_pces = PcesProto::answersPces(the_mesh.advertFeat1(c.id.pub_key)) || pcesIsSavedServer(c.id.pub_key);
     // Distance sort needs a shared location to order by — drop rows that have none
     // entirely (favourites included) so the list shows only sortable entries.
-    if (g_contacts_sort == CONTACTS_SORT_DISTANCE && c.gps_lat == 0 && c.gps_lon == 0) continue;
+    if (g_contacts_sort == CONTACTS_SORT_DISTANCE && c.gps_lat == 0 && c.gps_lon == 0 && !is_pces) continue;
     Entry& e = s_entries[n_entries++];
     e.mesh_idx   = i;
+    e.is_pces    = is_pces;
     e.type       = c.type;
     e.has_dir    = (c.out_path_len != OUT_PATH_UNKNOWN && c.out_path_len > 0);
     e.has_gps    = (c.gps_lat != 0 || c.gps_lon != 0);
@@ -51148,6 +51153,7 @@ static void refreshContactsList() {
     if (ea->is_fav != eb->is_fav) {
       return ea->is_fav ? -1 : 1;
     }
+    if (ea->is_pces != eb->is_pces) return ea->is_pces ? -1 : 1;   // PCES servers next (never cut)
     // `prim` < 0 means a comes before b in the mode's NATURAL order; the asc/desc
     // toggle (g_contacts_sort_desc) flips just this primary key at the very end.
     int prim = 0;
