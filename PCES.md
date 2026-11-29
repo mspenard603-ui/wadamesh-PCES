@@ -43,7 +43,13 @@ Nothing is sent before **Find Best Route**. Each step is logged on the page.
    With 3 first hops that is at most 5 requests with INFO, the server's limit a minute (not counting retries of lost ones).
 4. **Accept.** PCES's own data must back the route:
    - the weakest leg is at least **3 dB above the decode limit** INFO reported;
+   - the route's **metric is at least 20**. The SNR check alone passes a leg measured once:
+     a metric 1 route had a weakest leg 4 dB over the limit, and on Commsol's data routes
+     under 20 came back 13-18% of the time;
    - INFO's newest measurement is at most **60 minutes** old.
+
+   A first hop that is the server's own repeater while the station isn't relaying (monitor
+   mode) is answered "A unknown" by Commsol from 2026-11-29, so the next first hop is asked.
 
    If accepted, the route is installed as the target's out path and the previous one is kept. If not, the reason is shown, with **Use anyway**.
 
@@ -188,6 +194,8 @@ spec's worked example.
 - The ask never runs while the PCES page is open or another request is in flight.
 - The answer is installed, with a toast, if the server has no route yet or its route is
   one PCES installed earlier. A route MeshCore learned itself is left alone.
+- An answer with a metric under 20 (the same floor as Find Best Route) is never installed
+  automatically; the toast says so.
 
 **When you move.** Every 30 s the T-Deck compares its GPS position with where it was
 when the server's route was last asked. After **0.5 km** it asks again, at most once

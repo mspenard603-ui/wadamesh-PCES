@@ -62,6 +62,10 @@ static constexpr uint32_t kPcesAutoEveryMs  = 6u * 60u * 60u * 1000u;   // re-as
 static constexpr uint32_t kPcesAutoHoldMs   = 60000;   // a queued advert job waits this long
 static constexpr int      kPcesMarginQ4     = 12;      // MARGIN_DB 3.0, in SNR x4 units
 static constexpr uint16_t kPcesMaxDataAgeMin = 60;     // MAX_DATA_AGE_MIN
+// MIN_METRIC: the weakest leg's SNR alone passes a leg measured once. Commsol 2026-11-29 answered
+// a metric 1 route (legs measured 1 to 3 times, weakest 4 dB over the limit); on tank's data
+// routes under 20 came back 13-18 % of the time, against 78 % at 80 and over.
+static constexpr uint8_t  kPcesMinMetric    = 20;
 static constexpr int      kPcesMaxFirstHops = 3;       // MAX_FIRST_HOPS
 static constexpr int      kPcesLogMax       = 10;
 static constexpr int      kPcesAcceptedMax  = 8;
@@ -616,6 +620,10 @@ void pcesAccept() {
     pcesFmtSnr(s_pces->info.decode_limit4, lim, sizeof lim);
     snprintf(whyb, sizeof whyb, TR("weakest leg %s is less than 3 dB above the decode limit %s"), snr, lim);
     why = whyb;
+  } else if (a.metric < kPcesMinMetric) {
+    snprintf(whyb, sizeof whyb, TR("metric %u is under %u: PCES has too little or too weak data on this route"),
+             (unsigned)a.metric, (unsigned)kPcesMinMetric);
+    why = whyb;
   } else if (s_pces->info.newest_min > kPcesMaxDataAgeMin) {
     snprintf(whyb, sizeof whyb, TR("PCES's newest measurement is %u min old (max %u)"),
              (unsigned)s_pces->info.newest_min, (unsigned)kPcesMaxDataAgeMin);
@@ -691,6 +699,14 @@ void pcesAutoAnswer() {
   memcpy(s_pces->answer_for, srv->id.pub_key, PUB_KEY_SIZE);
   s_pces->have_answer = true;
   char msg[96];
+  // Thin data: the same metric floor as Find Best Route's step 4 (no INFO here, so that
+  // floor is the check). Nothing installed; the answer stays on the page.
+  if (s_pces->ans.metric < kPcesMinMetric) {
+    snprintf(msg, sizeof msg, TR("PCES: best path to %s has metric %u (under %u): not installed."),
+             pcesName(*srv), (unsigned)s_pces->ans.metric, (unsigned)kPcesMinMetric);
+    g_lv.task->showAlert(msg, 2600);
+    return;
+  }
   // Install when there is no route yet, or when the route is one PCES installed earlier
   // (after a move it is likely stale). A route MeshCore learned itself is left alone.
   if (srv->out_path_len == OUT_PATH_UNKNOWN || the_mesh.uiRoutePinned(srv->id.pub_key)) {
@@ -1579,6 +1595,10 @@ void pcesRenderMain() {
     if (can || mine) {
       lv_obj_t* cc = setCardIn(s_pces_page, TR("Route benchmark (dev)"));
       const char* names[2] = { TR("Default"), TR("PCES") };
+      if (const PcesAccepted* acc = pcesAcceptedFor(t->id.pub_key))
+        if (!acc->backed)
+          setNote(cc, "The PCES route failed the acceptance check and was installed with Use anyway: PCES's own "
+                      "data does not back it, so a comparison mostly measures thin data.", SET_TONE_WARN);
       for (int k = 0; k < 2; ++k) {
         char rt[64];
         const uint8_t len = mine ? s_pces->cmp[k].len : (k ? pl : dl);
