@@ -140,6 +140,16 @@ int main() {
     assert(P::makePlan(one, 1, 0, pub, true, p) == P::PLAN_BAD_WIDTH);
     assert(P::makePlan(one, 1, 4, pub, true, p) == P::PLAN_BAD_WIDTH);
   }
+  // First-hop order: Commsol identities (0xC5xx) after ordinary repeaters, stable.
+  {
+    const uint16_t f[] = { 0xC502, 0x0000, 0xC500, 0x1234, 0x0000 };
+    uint8_t o[5];
+    P::orderFirstHops(f, 5, o);
+    assert(o[0] == 1 && o[1] == 3 && o[2] == 4 && o[3] == 0 && o[4] == 2);
+    const uint16_t g[] = { 0xC502 };
+    P::orderFirstHops(g, 1, o);
+    assert(o[0] == 0);   // a station alone is still a candidate
+  }
   // Every status has text.
   for (int s = 0; s <= 9; ++s) assert(P::statusText((uint8_t)s)[0]);
 

@@ -81,7 +81,7 @@ enum PcesRun : uint8_t { PRUN_NONE = 0, PRUN_TEST, PRUN_INFO, PRUN_AUTO };
 enum PcesStep : uint8_t { PST_IDLE = 0, PST_LOGIN_WAIT, PST_INFO_SEND, PST_INFO_WAIT, PST_PATH_SEND, PST_PATH_WAIT };
 enum PcesView : uint8_t { PV_MAIN = 0, PV_PICK };
 
-struct PcesFirstHop { uint8_t hop[PP::MAX_WIDTH]; char name[24]; };
+struct PcesFirstHop { uint8_t hop[PP::MAX_WIDTH]; char name[24]; bool commsol; };
 struct PcesAccepted {
   bool     used;
   uint8_t  pub[PUB_KEY_SIZE];
@@ -201,6 +201,7 @@ void pcesInstall(bool backed);   // fwd
 void pcesCompareTick(uint32_t now);   // fwd
 void pcesBenchMissed();              // fwd
 void pcesBadgesChanged();            // fwd
+const PcesAccepted* pcesAcceptedFor(const uint8_t* pub);   // fwd
 void pcesSendLogin();                // fwd
 void pcesMoveBaseline(const ContactInfo& srv);   // fwd
 void pcesSeedStart(const ContactInfo& t, bool log);   // fwd
@@ -493,6 +494,7 @@ void pcesAddHop(const uint8_t* hop, const char* name) {
   auto& h = s_pces->hops[s_pces->n_hops++];
   memcpy(h.hop, hop, s_pces->width);
   snprintf(h.name, sizeof h.name, "%s", name ? name : "");
+  h.commsol = false;
 }
 const char* pcesNameForHop(const uint8_t* hop, uint8_t width) {
   const uint32_t n = the_mesh.getNumContacts();
@@ -503,11 +505,55 @@ const char* pcesNameForHop(const uint8_t* hop, uint8_t width) {
   }
   return nullptr;
 }
+// Is this first hop (a `width`-byte hash) a Commsol node -- a PCES station's own identity?
+bool pcesHopIsCommsol(const uint8_t* hop, uint8_t width) {
+  const uint32_t n = the_mesh.getNumContacts();
+  for (uint32_t i = 0; i < n; ++i) {
+    ContactInfo c;
+    if (the_mesh.getContactByIdx(i, c) && memcmp(c.id.pub_key, hop, width) == 0 &&
+        PP::isCommsolNode(the_mesh.advertFeat1(c.id.pub_key)))
+      return true;
+  }
+  return false;
+}
+// Up to kPcesMaxFirstHops first hops, from (in this order of preference):
+//   1. the target's current first hop -- but when its stored route is the one PCES
+//      installed, the first hop of the route before PCES, so a failed PCES route does not
+//      keep feeding its own first hop back in;
+//   2. repeaters this radio hears directly: Discover hits, best SNR first;
+//   3. repeater contacts with a 0-hop route, most recently heard first.
+// Commsol nodes (a PCES station's own identity: in monitor / no_tx mode it does not
+// relay, and it is often the best-heard node) go after all ordinary candidates, never
+// ahead of one (PcesProto::orderFirstHops).
 void pcesFindFirstHops(const ContactInfo& t) {
   s_pces->n_hops = 0;
-  // The target's current first hop, if it has a route through relays.
-  if (pcesHasPath(t) && (t.out_path_len & 63) > 0) pcesAddHop(t.out_path, pcesNameForHop(t.out_path, s_pces->width));
-  // Repeaters this radio hears directly: Discover hits (heard direct), best SNR first.
+  struct Cand { uint8_t hop[PP::MAX_WIDTH]; char name[24]; uint16_t f1; };
+  static Cand cand[16];
+  int nc = 0;
+  const uint8_t w = s_pces->width;
+  auto add = [&](const uint8_t* hop, const char* name) {
+    if (nc >= 16) return;
+    for (int k = 0; k < nc; ++k) if (memcmp(cand[k].hop, hop, w) == 0) return;
+    if (s_pces->hop_exclude_set && memcmp(hop, s_pces->hop_exclude, w) == 0) return;
+    memcpy(cand[nc].hop, hop, w);
+    snprintf(cand[nc].name, sizeof cand[nc].name, "%s", name ? name : "");
+    cand[nc].f1 = pcesHopIsCommsol(hop, w) ? 0xC500 : 0;
+    ++nc;
+  };
+  // 1. The target's first hop (or the one before PCES replaced its route).
+  {
+    uint8_t len = t.out_path_len;
+    const uint8_t* path = t.out_path;
+    if (const PcesAccepted* a = pcesAcceptedFor(t.id.pub_key)) {
+      const bool is_pces_route = t.out_path_len == a->new_len &&
+          memcmp(t.out_path, a->new_path, (size_t)(a->new_len & 63) * ((a->new_len >> 6) + 1)) == 0;
+      if (is_pces_route) { len = a->old_len; path = a->old_path; }
+    }
+    const bool fixed = len != OUT_PATH_UNKNOWN && mesh::Packet::isValidPathLen(len);
+    // Only at this run's width: a hash of another size is not this run's first hop.
+    if (fixed && (len & 63) > 0 && (uint8_t)((len >> 6) + 1) == w) add(path, pcesNameForHop(path, w));
+  }
+  // 2. Repeaters this radio hears directly: Discover hits (heard direct), best SNR first.
   {
     MyMesh::DiscoverHit best[8]; int nb = 0;
     for (uint8_t i = 0; i < the_mesh.discoverCount() && nb < 8; ++i) {
@@ -519,25 +565,34 @@ void pcesFindFirstHops(const ContactInfo& t) {
         if (best[j].our_snr_q4 > best[i].our_snr_q4) { MyMesh::DiscoverHit x = best[i]; best[i] = best[j]; best[j] = x; }
     for (int i = 0; i < nb; ++i) {
       ContactInfo* c = the_mesh.lookupContactByPubKey(best[i].pubkey, PUB_KEY_SIZE);
-      pcesAddHop(best[i].pubkey, c ? pcesName(*c) : nullptr);
+      add(best[i].pubkey, c ? pcesName(*c) : nullptr);
     }
   }
-  // Repeater contacts we reach directly (0-hop route), most recently heard first.
+  // 3. Repeater contacts we reach directly (0-hop route), most recently heard first.
   {
     const uint32_t n = the_mesh.getNumContacts();
-    for (int pass = 0; pass < kPcesMaxFirstHops && s_pces->n_hops < kPcesMaxFirstHops; ++pass) {
+    for (int pass = 0; pass < 8 && nc < 16; ++pass) {
       int best = -1; uint32_t best_ts = 0; ContactInfo bc;
       for (uint32_t i = 0; i < n; ++i) {
         ContactInfo c;
         if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER || c.out_path_len != 0) continue;
         bool taken = false;
-        for (int k = 0; k < s_pces->n_hops; ++k) if (memcmp(s_pces->hops[k].hop, c.id.pub_key, s_pces->width) == 0) taken = true;
+        for (int k = 0; k < nc; ++k) if (memcmp(cand[k].hop, c.id.pub_key, w) == 0) taken = true;
         if (taken) continue;
         if (best < 0 || c.last_advert_timestamp > best_ts) { best = (int)i; best_ts = c.last_advert_timestamp; bc = c; }
       }
       if (best < 0) break;
-      pcesAddHop(bc.id.pub_key, pcesName(bc));
+      add(bc.id.pub_key, pcesName(bc));
     }
+  }
+  // Ordinary repeaters first, Commsol nodes after; the first kPcesMaxFirstHops are asked.
+  uint16_t f1[16]; uint8_t order[16];
+  for (int k = 0; k < nc; ++k) f1[k] = cand[k].f1;
+  PP::orderFirstHops(f1, nc, order);
+  for (int k = 0; k < nc && s_pces->n_hops < kPcesMaxFirstHops; ++k) {
+    const Cand& c = cand[order[k]];
+    pcesAddHop(c.hop, c.name);
+    if (s_pces->n_hops) s_pces->hops[s_pces->n_hops - 1].commsol = PP::isCommsolNode(c.f1);
   }
 }
 
@@ -964,8 +1019,11 @@ bool pcesOnBinaryReply(const ContactInfo& contact, const uint8_t* data, size_t l
     return true;
   }
   char hx[12]; pcesHex(s_pces->hops[s_pces->hop_i].hop, s_pces->width, hx, sizeof hx);
-  pcesLog(SET_TONE_WARN, TR("3. From %s: %s"), hx,
-          ok ? TR("answer does not start at that hop") : TR(PP::statusText(s_pces->ans.status)));
+  if (!ok && s_pces->ans.status == PP::ST_A_UNKNOWN && s_pces->hops[s_pces->hop_i].commsol)
+    pcesLog(SET_TONE_WARN, TR("3. %s (PCES station): not relaying, trying the next first hop"), hx);
+  else
+    pcesLog(SET_TONE_WARN, TR("3. From %s: %s"), hx,
+            ok ? TR("answer does not start at that hop") : TR(PP::statusText(s_pces->ans.status)));
   // PCES does not know this first hop (or has no path from it): the next request.
   if (!pcesNextPathRequest()) {
     pcesLog(SET_TONE_WARN, "%s", TR("No route found from any first hop."));

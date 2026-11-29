@@ -44,6 +44,18 @@ static constexpr uint8_t MAX_WIDTH = 3;    // MeshCore path hashes are 1..3 byte
 inline bool isCommsolNode(uint16_t feat1) { return (feat1 & 0xFF00) == 0xC500; }
 inline bool answersPces(uint16_t feat1) { return isCommsolNode(feat1) && (feat1 & 0x0002); }
 
+// First-hop order for a PATH run: candidates in the order found, but a Commsol node (a
+// PCES station's own identity) after every ordinary one. A station in monitor / no_tx
+// mode does not relay, and is often the best-heard node next to the client, so it must
+// not take a first-hop slot ahead of a working repeater. Stable within each group.
+// feat1[i]: candidate i's advert feature-1 word. Writes n indexes to `order`.
+inline void orderFirstHops(const uint16_t* feat1, int n, uint8_t* order) {
+  int k = 0;
+  for (int pass = 0; pass < 2; ++pass)
+    for (int i = 0; i < n; ++i)
+      if (isCommsolNode(feat1[i]) == (pass == 1)) order[k++] = (uint8_t)i;
+}
+
 inline const char* statusText(uint8_t st) {
   switch (st) {
     case ST_OK: return "ok";

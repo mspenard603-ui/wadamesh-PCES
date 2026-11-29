@@ -35,6 +35,16 @@ Nothing is sent before **Find Best Route**. Each step is logged on the page.
    - 0-hop repeater contacts, most recently heard first.
 
    PCES must know R, so several are kept to try.
+
+   Two rules keep a dead first hop from crowding out a working one:
+   - When the target's stored route is the one PCES installed, its first hop is taken
+     from the route *before* PCES. Otherwise a failed PCES route keeps feeding its own
+     first hop back in.
+   - Commsol nodes (a PCES station's own identity, marker `0xC5xx`) go after every
+     ordinary repeater. A station in monitor or no_tx mode doesn't relay, and it is
+     often the best-heard node, so it would otherwise take a slot ahead of a working
+     repeater. When Commsol answers "A unknown" for one, the log says "<hash> (PCES
+     station): not relaying, trying the next first hop".
 2. **Server.** A guest login (blank password; a station admits it as a PCES-only guest), reused for 15 minutes. Then **INFO**: link count, data window, newest measurement age, SF and decode limit.
 3. **Route.** PATH BOTH WAYS from R to the target: a path measured in both directions, each leg scored by its weaker one, so its reverse is safe to seed as the far end's way back (below). For a repeater or room the target is itself, and its own hash ends the path rather than being a hop. For a companion, which never relays, the target is its last relay, so a companion needs a known route first. When PCES doesn't know R, or has no path from it, the next R is tried.
    - No R has a path both ways: one plain **PATH** from the first R that PCES knows. That path is scored in our direction only, so it is installed but no return path is seeded.
