@@ -160,6 +160,9 @@ struct PcesState {
   // The page is rebuilt on every update: keep where the user had scrolled to.
   lv_coord_t keep_scroll;
   uint8_t  rendered_view;
+  // Follow the run's log: on Find Best Route bring the first step to the top, then keep
+  // the newest step in view as steps finish; stops when the run ends.
+  bool     follow_log, follow_jump;
   // Compare routes.
   bool     cmp_active, cmp_done, cmp_waiting;
   uint16_t cmp_i;                        // turns taken so far (even: default, odd: PCES)
@@ -183,6 +186,8 @@ struct PcesState {
 PcesState* s_pces = nullptr;   // psAlloc: zero-initialised
 lv_obj_t*  s_pces_root = nullptr;
 lv_obj_t*  s_pces_page = nullptr;
+lv_obj_t*  s_pces_log_first = nullptr;   // the current page's first / last log line
+lv_obj_t*  s_pces_log_last = nullptr;
 lv_timer_t* s_pces_timer = nullptr;   // the service tick: runs whether or not the page is open
 char       s_pces_title[48] = "";
 
@@ -1310,6 +1315,8 @@ void pcesStartCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_pces) return;
   if (s_pces->run != PRUN_NONE) return;
   pcesStartTest();
+  s_pces->follow_log = true;
+  s_pces->follow_jump = true;   // first render: the first step to the top
   pcesRender();
 }
 void pcesStopCb(lv_event_t* e) {
@@ -1455,6 +1462,7 @@ void pcesNewPage() {
 }
 
 void pcesRenderPicker() {
+  s_pces_log_first = s_pces_log_last = nullptr;
   lv_obj_t* card = setCardIn(s_pces_page, TR("Choose a target"));
   setButton(card, UI_ICON_X, "Cancel", pcesPickCancelCb);
   // Most recently heard first; servers are not targets (their route is asked on their advert).
@@ -1495,6 +1503,19 @@ void pcesRender() {
     lv_obj_update_layout(s_pces_page);
     lv_obj_scroll_to_y(s_pces_page, s_pces->keep_scroll, LV_ANIM_OFF);
   }
+  if (s_pces->follow_log && s_pces->view == PV_MAIN && s_pces_log_first) {
+    lv_obj_update_layout(s_pces_page);
+    if (s_pces->follow_jump) {
+      // Bring the first step to the top of the page.
+      const lv_coord_t y = s_pces_log_first->coords.y1 - s_pces_page->coords.y1 + lv_obj_get_scroll_y(s_pces_page)
+                           - lv_obj_get_style_pad_top(s_pces_page, LV_PART_MAIN);
+      lv_obj_scroll_to_y(s_pces_page, LV_MAX(0, y), LV_ANIM_OFF);
+      s_pces->follow_jump = false;
+    } else if (s_pces_log_last) {
+      lv_obj_scroll_to_view_recursive(s_pces_log_last, LV_ANIM_OFF);   // the newest step in view
+    }
+    if (s_pces->run == PRUN_NONE) s_pces->follow_log = false;   // the run is over: stop following
+  }
 }
 void pcesRenderMain() {
   char buf[200];
@@ -1517,8 +1538,12 @@ void pcesRenderMain() {
     setButton(card, UI_ICON_ACTIVITY, s_pces->trace_tag ? "Tracing..." : "Trace route", pcesTraceCb);
   if (running && s_pces->run == PRUN_AUTO)
     pcesText(card, TR("Asking a PCES server for the path to it (its advert just arrived)..."), &g_font_12, COLOR_SUB);
-  for (int i = 0; i < s_pces->n_log; ++i)
-    pcesText(card, s_pces->log[i].text, &g_font_12, pcesToneColor(s_pces->log[i].tone));
+  s_pces_log_first = s_pces_log_last = nullptr;
+  for (int i = 0; i < s_pces->n_log; ++i) {
+    lv_obj_t* l = pcesText(card, s_pces->log[i].text, &g_font_12, pcesToneColor(s_pces->log[i].tone));
+    if (!s_pces_log_first) s_pces_log_first = l;
+    s_pces_log_last = l;
+  }
   if (s_pces->can_use_anyway && !running)
     setButton(card, UI_ICON_CHECK, "Use anyway", pcesUseAnywayCb);
   if (!running && s_pces->n_log == 0)
@@ -1743,6 +1768,7 @@ void pcesClose() {
   if (!s_pces_root) return;
   if (s_pces) { s_pces->open = false; s_pces->view = PV_MAIN; }
   s_pces_page = nullptr;
+  s_pces_log_first = s_pces_log_last = nullptr;   // their page is going
   popupClose(&s_pces_root);
   appPageEnd(pcesBack);
 }
