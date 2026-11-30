@@ -57,6 +57,11 @@ Nothing is sent before **Find Best Route**. Each step is logged on the page.
      a metric 1 route had a weakest leg 4 dB over the limit, and on Commsol's data routes
      under 20 came back 13-18% of the time;
    - INFO's newest measurement is at most **60 minutes** old.
+   - no leg of the route is **stale**. From 2026-11-30 Commsol searches links measured in the
+     last 48 h first, and sets PATH flags bit 2 (0x04) only when no path over fresh links
+     exists. A long-measured link keeps most of its metric for days after nothing has
+     crossed it, and it may have gone quiet because it broke. (PATH flags: bit 0 starts at
+     the server, bit 1 ends there, bit 2 a stale leg; older servers never set bit 2.)
 
    A first hop that is the server's own repeater while the station isn't relaying (monitor
    mode) is answered "A unknown" by Commsol from 2026-11-29, so the next first hop is asked.
@@ -204,8 +209,8 @@ spec's worked example.
 - The ask never runs while the PCES page is open or another request is in flight.
 - The answer is installed, with a toast, if the server has no route yet or its route is
   one PCES installed earlier. A route MeshCore learned itself is left alone.
-- An answer with a metric under 20 (the same floor as Find Best Route) is never installed
-  automatically; the toast says so.
+- An answer with a metric under 20, or with a stale leg (the same rules as Find Best
+  Route), is never installed automatically; the toast says so.
 
 **When you move.** Every 30 s the T-Deck compares its GPS position with where it was
 when the server's route was last asked. After **0.5 km** it asks again, at most once

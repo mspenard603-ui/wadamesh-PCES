@@ -140,6 +140,15 @@ int main() {
     assert(P::makePlan(one, 1, 0, pub, true, p) == P::PLAN_BAD_WIDTH);
     assert(P::makePlan(one, 1, 4, pub, true, p) == P::PLAN_BAD_WIDTH);
   }
+  // PATH flags bit 2: a stale leg (Commsol 2026-11-30); bits 0/1 unchanged.
+  {
+    std::vector<uint8_t> r = hex("01 01 00 50 1D 06 02 3A 7D B4 1E");   // flags 0x06
+    P::PathAnswer pa;
+    assert(P::decodePath(r.data(), r.size(), 2, pa));
+    assert(pa.stale_leg && pa.ends_at_station && !pa.starts_at_station);
+    r = hex("01 01 00 50 1D 02 02 3A 7D B4 1E");                        // flags 0x02
+    assert(P::decodePath(r.data(), r.size(), 2, pa) && !pa.stale_leg);
+  }
   // First-hop order: Commsol identities (0xC5xx) after ordinary repeaters, stable.
   {
     const uint16_t f[] = { 0xC502, 0x0000, 0xC500, 0x1234, 0x0000 };

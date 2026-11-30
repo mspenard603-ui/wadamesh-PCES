@@ -683,6 +683,10 @@ void pcesAccept() {
     snprintf(whyb, sizeof whyb, TR("metric %u is under %u: PCES has too little or too weak data on this route"),
              (unsigned)a.metric, (unsigned)kPcesMinMetric);
     why = whyb;
+  } else if (a.stale_leg) {
+    // Commsol 2026-11-30: flags bit 2. A long-measured link keeps most of its metric for days
+    // after nothing has crossed it, and it may have gone quiet because it broke.
+    why = TR("a leg of the route is stale (not measured lately): PCES has no path over fresh links only");
   } else if (s_pces->info.newest_min > kPcesMaxDataAgeMin) {
     snprintf(whyb, sizeof whyb, TR("PCES's newest measurement is %u min old (max %u)"),
              (unsigned)s_pces->info.newest_min, (unsigned)kPcesMaxDataAgeMin);
@@ -763,6 +767,11 @@ void pcesAutoAnswer() {
   if (s_pces->ans.metric < kPcesMinMetric) {
     snprintf(msg, sizeof msg, TR("PCES: best path to %s has metric %u (under %u): not installed."),
              pcesName(*srv), (unsigned)s_pces->ans.metric, (unsigned)kPcesMinMetric);
+    g_lv.task->showAlert(msg, 2600);
+    return;
+  }
+  if (s_pces->ans.stale_leg) {   // flags bit 2: no path over fresh links only
+    snprintf(msg, sizeof msg, TR("PCES: best path to %s has a stale leg: not installed."), pcesName(*srv));
     g_lv.task->showAlert(msg, 2600);
     return;
   }

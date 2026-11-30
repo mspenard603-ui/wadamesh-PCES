@@ -19,6 +19,9 @@
 //           (a server from before it answers status 9, unsupported)
 //   response  (after the 4-byte reflected tag) [1][op][status] + body when status 0
 //     PATH, PATH BOTH WAYS  [metric u8][weakest SNR i8][flags u8][count u8][count x width]
+//       flags: bit 0 starts at the answering station, bit 1 ends there, bit 2 (Commsol
+//       2026-11-30 on) a leg is stale -- not measured for 48 h; set only when no path
+//       over fresh links exists. Older servers never set bit 2.
 //     LINK  [ab u8][ba u8][ab SNR i8][ba SNR i8][ab n u16][ba n u16][age min u16]
 //     INFO  [window h u16][links u16][newest min u16][decode limit i8][SF u8]
 #include <stddef.h>
@@ -107,6 +110,7 @@ struct PathAnswer {
   int8_t  weakest_snr4 = SNR_NONE;
   bool    starts_at_station = false, ends_at_station = false;
   bool    both_ways = false;                 // a PATH BOTH WAYS answer: its reverse holds too
+  bool    stale_leg = false;                 // flags bit 2: a leg not measured for 48 h
   uint8_t width = 0, hops = 0;
   uint8_t hop[MAX_HOPS * MAX_WIDTH] = {0};   // hops x width bytes, relays from A to B
 };
@@ -146,6 +150,7 @@ inline bool decodePath(const uint8_t* d, size_t len, uint8_t width, PathAnswer& 
   out.weakest_snr4 = (int8_t)d[4];
   out.starts_at_station = (d[5] & 1) != 0;
   out.ends_at_station = (d[5] & 2) != 0;
+  out.stale_leg = (d[5] & 4) != 0;
   out.width = width;
   out.hops = n;
   memcpy(out.hop, d + 7, (size_t)n * width);
