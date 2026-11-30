@@ -558,7 +558,8 @@ void pcesFindFirstHops(const ContactInfo& t) {
     MyMesh::DiscoverHit best[8]; int nb = 0;
     for (uint8_t i = 0; i < the_mesh.discoverCount() && nb < 8; ++i) {
       MyMesh::DiscoverHit h;
-      if (the_mesh.discoverGet(i, h) && h.node_type == ADV_TYPE_REPEATER && h.path_len == 0) best[nb++] = h;
+      // Heard directly: hop count 0 (the low 6 bits; the top 2 carry the hash size).
+      if (the_mesh.discoverGet(i, h) && h.node_type == ADV_TYPE_REPEATER && (h.path_len & 63) == 0) best[nb++] = h;
     }
     for (int i = 0; i < nb; ++i)
       for (int j = i + 1; j < nb; ++j)
@@ -575,7 +576,10 @@ void pcesFindFirstHops(const ContactInfo& t) {
       int best = -1; uint32_t best_ts = 0; ContactInfo bc;
       for (uint32_t i = 0; i < n; ++i) {
         ContactInfo c;
-        if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER || c.out_path_len != 0) continue;
+        // Zero hops: the hop count (low 6 bits) is 0. The top 2 bits are the hash size, so a
+        // direct route learned with 2-byte hashes is 0x40, not 0 (2026-11-29: NH-MANCH, direct,
+        // was skipped). OUT_PATH_UNKNOWN (0xFF) has a count of 63, so it is skipped too.
+        if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER || (c.out_path_len & 63) != 0) continue;
         bool taken = false;
         for (int k = 0; k < nc; ++k) if (memcmp(cand[k].hop, c.id.pub_key, w) == 0) taken = true;
         if (taken) continue;
