@@ -251,17 +251,18 @@ What it does:
    - then the other repeater contacts, in public-key order;
    - at most 10 targets.
 
-   A target counts only if all of these hold:
-   - it has a stored route (there are no discovery floods);
-   - PCES answers PATH BOTH WAYS (op 3) for it;
-   - that path differs from the stored route. If the stored route was installed by PCES
-     (an earlier Find Best Route), the default side is the route it replaced, as in
-     the route benchmark. The CSV records `default_src=pre-pces`. If the route it
-     replaced was a flood, the target is skipped.
+   Each target's **default path** (MeshCore's own) comes, in order, from:
+   - its stored route;
+   - the route that an earlier PCES install (Find Best Route) replaced;
+   - otherwise one path discovery. This is a flood, capped at 10 per run, and the
+     contact's stored route is left as it was.
 
-   PCES stations' own identities are skipped. Each skip is logged with its reason.
-   The first hop asked from is NH-MANCH when it is a contact; otherwise it is Find Best
-   Route's first candidate.
+   The source goes into the CSV as `default_src` (`stored`, `pre-pces` or
+   `discovered`). PCES is asked only once the default path is known. A target counts
+   only if PCES answers PATH BOTH WAYS (op 3) for it and that path differs from the
+   default path. PCES stations' own identities are skipped. Each skip is logged with
+   its reason. The first hop asked from is NH-MANCH when it is a contact; otherwise
+   it is Find Best Route's first candidate.
 3. **Per target:**
    - one PATH BOTH WAYS ask, right before the target's rounds. The answer is used as
      given, even with the stale-leg flag set; the flag is recorded;
@@ -278,7 +279,7 @@ What it does:
 5. **Limits:**
    - at most 10 PCES asks. A lost packet is retried up to 3 times within the same ask;
    - at most 600 traces in all;
-   - no floods.
+   - at most 10 path discoveries (floods); nothing else floods.
 6. **On screen:** a card at the top of the PCES page shows:
    - the current target;
    - the round, n of 50;
@@ -287,7 +288,7 @@ What it does:
    Any key, or the card's Stop button, ends the run after the current trace. If the
    screen is dark, the first touch only wakes it; a key works either way. At the end
    the card shows "done" with the totals, and nothing more is sent.
-7. **Runs once per build.** A run that sent anything writes `/pces/autobench.done`
+7. **Runs once per build.** A run that sent anything (a request or a discovery) writes `/pces/autobench.done`
    holding the build id. Later boots of the same build don't run again; a newly
    flashed build runs once. To run again, create `/pces/autobench.go` (any content). It is
    removed when the run starts.

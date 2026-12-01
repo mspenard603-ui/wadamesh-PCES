@@ -1472,12 +1472,17 @@ static constexpr int      kAbMaxTargets  = 10;
 static constexpr int      kAbMaxAsks     = 10;
 static constexpr uint32_t kAbMaxTraces   = 600;
 static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
-enum AbPhase : uint8_t { AB_OFF = 0, AB_CHECK, AB_WAIT_SERVER, AB_NEXT, AB_ASKING, AB_RUNNING, AB_DONE };
+static constexpr int      kAbMaxFloods   = 10;      // path discoveries (one flood each)
+enum AbPhase : uint8_t { AB_OFF = 0, AB_CHECK, AB_WAIT_SERVER, AB_NEXT, AB_DISCOVER, AB_SETTLE, AB_ASKING, AB_RUNNING, AB_DONE };
 struct PcesAb {
   uint8_t  phase;
   uint32_t t0, deadline;
   uint16_t cand[64]; int n_cand, cand_i;   // contact indexes, in the fixed order
-  int      targets, asks;
+  int      targets, asks, floods;
+  uint8_t  dlen; uint8_t dpath[MAX_PATH_SIZE];   // this target's default (MeshCore) path
+  const char* dsrc;                              // "stored", "pre-pces", "discovered"
+  uint8_t  tpub[PUB_KEY_SIZE];
+  uint32_t until;
   uint32_t traces;
   int      back[2], sent[2];              // run totals, 0 default / 1 PCES
   bool     stop;
@@ -1507,11 +1512,11 @@ bool pcesAbKey() {
 void pcesAbFinish(const char* why) {
   s_ab.phase = AB_DONE;
   snprintf(s_ab.msg, sizeof s_ab.msg, "%s", why);
-  pcesAbLog("# done: %s. targets=%d asks=%d traces=%lu default=%d/%d pces=%d/%d", why, s_ab.targets, s_ab.asks,
+  pcesAbLog("# done: %s. targets=%d asks=%d floods=%d traces=%lu default=%d/%d pces=%d/%d", why, s_ab.targets, s_ab.asks, s_ab.floods,
             (unsigned long)s_ab.traces, s_ab.back[0], s_ab.sent[0], s_ab.back[1], s_ab.sent[1]);
   // No second run on the next boot -- unless nothing was sent at all (the server was never
   // heard): then the next boot tries again.
-  if (s_ab.asks > 0) pcesCsvWrite("/pces/autobench.done", kAbBuild, true);
+  if (s_ab.asks > 0 || s_ab.floods > 0) pcesCsvWrite("/pces/autobench.done", kAbBuild, true);
   if (s_pces) s_pces->dirty = true;
 }
 // The fixed target order: the named six (where present, repeaters), then the other
@@ -1561,7 +1566,36 @@ bool pcesAbFirstHop(const ContactInfo& t) {
   pcesFindFirstHops(t);
   return s_pces->n_hops > 0;
 }
-// Next candidate: check the local rule, then ask PCES (one ask, PATH BOTH WAYS).
+// The ask for the target in s_ab.tpub, once its default path is known.
+void pcesAbAsk() {
+  ContactInfo* srv = pcesServer();
+  ContactInfo* tp = the_mesh.lookupContactByPubKey(s_ab.tpub, PUB_KEY_SIZE);
+  s_ab.phase = AB_NEXT;
+  if (!srv) { pcesAbFinish("PCES server no longer a contact"); return; }
+  if (!tp) { pcesAbLog("skip %s: target gone", s_ab.tname); return; }
+  if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (10) used"); return; }
+  const ContactInfo& t = *tp;
+  s_pces->width = (uint8_t)((s_ab.dlen >> 6) + 1);
+  if (s_pces->width > PP::MAX_WIDTH) { pcesAbLog("skip %s: default path uses %u-byte hashes", t.name, (unsigned)s_pces->width); return; }
+  if (!pcesAbFirstHop(t)) { pcesAbLog("skip %s: no first hop known", t.name); return; }
+  // Ask: B = the target itself (a repeater), A = the first hop, PATH BOTH WAYS.
+  memcpy(s_pces->target, t.id.pub_key, PUB_KEY_SIZE);
+  memcpy(s_pces->answer_for, t.id.pub_key, PUB_KEY_SIZE);
+  s_pces->b_is_contact = true;
+  memcpy(s_pces->b, t.id.pub_key, 4); s_pces->blen = 4;
+  s_pces->ask_both = true;
+  s_pces->hop_i = 0;
+  s_pces->ans = PP::PathAnswer();   // no answer from an earlier ask can count for this one
+  s_pces->route_hops = -1;
+  s_ab.asks++;
+  s_ab.phase = AB_ASKING;
+  char hx[12]; pcesHex(s_pces->hops[0].hop, s_pces->width, hx, sizeof hx);
+  snprintf(s_ab.msg, sizeof s_ab.msg, TR("Asking PCES for %s (from %s)..."), t.name, hx);
+  pcesBegin(PRUN_AB, srv, PST_PATH_SEND);
+  s_pces->dirty = true;
+}
+// Next candidate: find its default path (MeshCore's own: the stored route, the route an
+// earlier PCES install replaced, or one path discovery), then ask PCES.
 void pcesAbNext() {
   if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
   if (s_ab.targets >= kAbMaxTargets) { pcesAbFinish("10 targets done"); return; }
@@ -1576,25 +1610,33 @@ void pcesAbNext() {
     if (memcmp(t.id.pub_key, srv->id.pub_key, PUB_KEY_SIZE) == 0 || PP::isCommsolNode(the_mesh.advertFeat1(t.id.pub_key))) {
       pcesAbLog("skip %s: a PCES station's own identity", t.name); continue;
     }
-    if (!pcesHasPath(t)) { pcesAbLog("skip %s: no stored route (no discovery flood in this run)", t.name); continue; }
-    s_pces->width = (uint8_t)((t.out_path_len >> 6) + 1);
-    if (s_pces->width > PP::MAX_WIDTH) { pcesAbLog("skip %s: stored route uses %u-byte hashes", t.name, (unsigned)s_pces->width); continue; }
-    if (!pcesAbFirstHop(t)) { pcesAbLog("skip %s: no first hop known", t.name); continue; }
-    // Ask: B = the target itself (a repeater), A = the first hop, PATH BOTH WAYS.
-    memcpy(s_pces->target, t.id.pub_key, PUB_KEY_SIZE);
-    memcpy(s_pces->answer_for, t.id.pub_key, PUB_KEY_SIZE);
-    s_pces->b_is_contact = true;
-    memcpy(s_pces->b, t.id.pub_key, 4); s_pces->blen = 4;
-    s_pces->ask_both = true;
-    s_pces->hop_i = 0;
-    s_pces->ans = PP::PathAnswer();   // no answer from an earlier ask can count for this one
-    s_pces->route_hops = -1;
+    memcpy(s_ab.tpub, t.id.pub_key, PUB_KEY_SIZE);
     snprintf(s_ab.tname, sizeof s_ab.tname, "%s", t.name);
-    s_ab.asks++;
-    s_ab.phase = AB_ASKING;
-    char hx[12]; pcesHex(s_pces->hops[0].hop, s_pces->width, hx, sizeof hx);
-    snprintf(s_ab.msg, sizeof s_ab.msg, TR("Asking PCES for %s (from %s)..."), t.name, hx);
-    pcesBegin(PRUN_AB, srv, PST_PATH_SEND);
+    uint8_t len = t.out_path_len; const uint8_t* path = t.out_path; s_ab.dsrc = "stored";
+    if (const PcesAccepted* acc = pcesAcceptedFor(t.id.pub_key)) {
+      if (acc->new_len == t.out_path_len &&
+          memcmp(acc->new_path, t.out_path, (size_t)(t.out_path_len & 63) * ((t.out_path_len >> 6) + 1)) == 0) {
+        len = acc->old_len; path = acc->old_path; s_ab.dsrc = "pre-pces";   // PCES's own install
+      }
+    }
+    if (!pcesFloods(len)) {
+      s_ab.dlen = len; memcpy(s_ab.dpath, path, MAX_PATH_SIZE);
+      pcesAbAsk();
+      return;
+    }
+    // MeshCore would flood: learn the path it would use with one discovery. The
+    // contact's stored route is left as it was.
+    if (s_ab.floods >= kAbMaxFloods) {
+      pcesAbLog("skip %s: no fixed default path and the discovery budget (%d) is used", t.name, kAbMaxFloods); continue;
+    }
+    if (the_mesh.hasUIRequestPending()) { s_ab.cand_i--; return; }   // the request slot is busy: next tick
+    ContactInfo* tp = the_mesh.lookupContactByPubKey(t.id.pub_key, PUB_KEY_SIZE);
+    const int r = tp ? the_mesh.uiDiscoverPath(*tp) : MSG_SEND_FAILED;
+    if (r != MSG_SEND_SENT_FLOOD && r != MSG_SEND_SENT_DIRECT) { pcesAbLog("skip %s: path discovery not sent (radio busy)", t.name); continue; }
+    s_ab.floods++;
+    s_ab.phase = AB_DISCOVER;
+    s_ab.until = millis() + kPcesDiscoverWaitMs;
+    snprintf(s_ab.msg, sizeof s_ab.msg, TR("Finding %s's default path (discovery %d of %d)..."), t.name, s_ab.floods, kAbMaxFloods);
     s_pces->dirty = true;
     return;
   }
@@ -1615,26 +1657,12 @@ void pcesAbAnswer(bool ok) {
   }
   auto& d = s_pces->cmp[0]; auto& p = s_pces->cmp[1];
   memset(s_pces->cmp, 0, sizeof s_pces->cmp);
-  d.len = t->out_path_len; memcpy(d.path, t->out_path, MAX_PATH_SIZE);
-  // A route PCES installed earlier (Find Best Route) is not MeshCore's default: compare
-  // against the route it replaced, as the route benchmark does.
-  bool was_pces = false;
-  if (const PcesAccepted* acc = pcesAcceptedFor(t->id.pub_key)) {
-    if (acc->new_len == t->out_path_len &&
-        memcmp(acc->new_path, t->out_path, (size_t)(t->out_path_len & 63) * ((t->out_path_len >> 6) + 1)) == 0) {
-      if (pcesFloods(acc->old_len)) {
-        pcesAbLog("skip %s: its stored route was installed by PCES and the one before it was a flood (no discovery in this run)", t->name);
-        return;
-      }
-      d.len = acc->old_len; memcpy(d.path, acc->old_path, MAX_PATH_SIZE);
-      was_pces = true;
-    }
-  }
+  d.len = s_ab.dlen; memcpy(d.path, s_ab.dpath, MAX_PATH_SIZE);
   p.len = (uint8_t)(((s_pces->plan.width - 1) << 6) | s_pces->route_hops);
   memcpy(p.path, s_pces->route, (size_t)s_pces->route_hops * s_pces->plan.width);
   if (pcesSameRoute(d, p)) {
     char dr0[64]; pcesFmtRoute(d.path, d.len & 63, (d.len >> 6) + 1, dr0, sizeof dr0);
-    pcesAbLog("skip %s: PCES path equals the %s route (%s)", t->name, was_pces ? "pre-PCES" : "stored", dr0);
+    pcesAbLog("skip %s: PCES path equals the default path (%s, %s)", t->name, s_ab.dsrc, dr0);
     return;
   }
   // Run its rounds through the route benchmark: 25 per route, ABBA, 30 s apart.
@@ -1642,7 +1670,7 @@ void pcesAbAnswer(bool ok) {
   const uint8_t flags = a.flags;   // raw, as received
   snprintf(s_pces->bench_extra, sizeof s_pces->bench_extra,
            "pces_metric=%u, pces_flags=0x%02X, pces_hops=%u, both_ways=1, default_src=%s, build=%s",
-           (unsigned)a.metric, (unsigned)flags, (unsigned)(p.len & 63), was_pces ? "pre-pces" : "stored", kAbBuild);   // hops = relays traced
+           (unsigned)a.metric, (unsigned)flags, (unsigned)(p.len & 63), s_ab.dsrc, kAbBuild);   // hops = relays traced
   s_pces->bench_abba = true;
   s_pces->bench_rounds_i = 1;   // 25
   s_pces->bench_gap_i = 1;      // 30 s
@@ -1654,7 +1682,7 @@ void pcesAbAnswer(bool ok) {
   char dr[64], pr[64];
   pcesFmtRoute(d.path, d.len & 63, (d.len >> 6) + 1, dr, sizeof dr);
   pcesFmtRoute(p.path, p.len & 63, (p.len >> 6) + 1, pr, sizeof pr);
-  pcesAbLog("target %d: %s default=%s pces=%s metric=%u flags=0x%02X csv=%s", s_ab.targets, t->name, dr, pr,
+  pcesAbLog("target %d: %s default=%s (%s) pces=%s metric=%u flags=0x%02X csv=%s", s_ab.targets, t->name, dr, s_ab.dsrc, pr,
             (unsigned)a.metric, (unsigned)flags, s_pces->bench_csv);
   snprintf(s_ab.msg, sizeof s_ab.msg, TR("Tracing: default %s vs PCES %s"), dr, pr);
   s_ab.phase = AB_RUNNING;
@@ -1679,7 +1707,8 @@ void pcesAbTick(uint32_t now) {
       pcesAbLog("# PCES autobench, build %s, epoch %lu", kAbBuild, (unsigned long)now_s);
       pcesAbLog("# rule: named six first (Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill Repeater, "
                 "PNMC-Pawt.N.-MC-R, NH-NASH-Greeley), then other repeater contacts by key; up to %d targets. "
-                "Qualifies: stored route, PATH BOTH WAYS answered, differs from the stored route. No floods.", kAbMaxTargets);
+                "Default path: the stored route; the route an earlier PCES install replaced; else one path discovery "
+                "(a flood, at most %d). Qualifies: PATH BOTH WAYS answered and different from the default path.", kAbMaxTargets, kAbMaxFloods);
       pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; caps: %d PCES asks, %lu traces",
                 kAbMaxAsks, (unsigned long)kAbMaxTraces);
       s_ab.phase = AB_WAIT_SERVER;
@@ -1702,6 +1731,26 @@ void pcesAbTick(uint32_t now) {
     }
     case AB_NEXT:
       if (s_pces->run == PRUN_NONE && !s_pces->cmp_active) pcesAbNext();
+      return;
+    case AB_DISCOVER: {
+      if (s_ab.stop) { the_mesh.uiCancelPathDiscovery(); pcesAbFinish("stopped by a key"); return; }
+      uint8_t len; uint8_t path[MAX_PATH_SIZE];
+      if (the_mesh.uiTakeDiscoveredPath(&len, path)) {
+        s_ab.dlen = len; memcpy(s_ab.dpath, path, MAX_PATH_SIZE); s_ab.dsrc = "discovered";
+        char dr[64]; pcesFmtRoute(path, len & 63, (len >> 6) + 1, dr, sizeof dr);
+        pcesAbLog("%s: discovery found default path %s", s_ab.tname, (len & 63) ? dr : "direct");
+        s_ab.phase = AB_SETTLE; s_ab.until = now + 20000;   // let the discovery's request finish
+      } else if ((int32_t)(now - s_ab.until) >= 0) {
+        the_mesh.uiCancelPathDiscovery();
+        pcesAbLog("skip %s: path discovery got no reply in 30 s", s_ab.tname);
+        s_ab.phase = AB_NEXT;
+      }
+      return;
+    }
+    case AB_SETTLE:
+      if (the_mesh.hasUIRequestPending() && (int32_t)(now - s_ab.until) < 0) return;
+      if (the_mesh.hasUIRequestPending()) the_mesh.cancelUIPingPending();
+      pcesAbAsk();
       return;
     case AB_ASKING:   // the run ended without an answer callback (e.g. the login was never sent)
       if (s_pces->run == PRUN_NONE) { s_pces->ans.status = PP::ST_MALFORMED; pcesAbAnswer(false); }

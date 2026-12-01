@@ -163,11 +163,11 @@ public:
       }
     }
     // WADA_DEMO_PCES_AB=1 (with WADA_DEMO_PCES=1): repeaters for the PCES_AUTOBENCH build's
-    // dry run -- NH-MANCH direct (the first hop), two of the named targets behind Hilltop
-    // (stored routes PCES can improve on), and one with no stored route (skipped, no flood).
+    // dry run -- NH-MANCH direct (the first hop), HUD-Alpine-RPT with no stored route (its
+    // default path comes from one discovery), Burns Hill and Zulu with stored routes.
     if (const char* ab = getenv("WADA_DEMO_PCES_AB"); ab && ab[0] == '1') {
       struct { const char* name; int hops; } const kAb[] = {
-        { "NH-MANCH", 0 }, { "Burns Hill Repeater", 2 }, { "HUD-Alpine-RPT", 1 }, { "Zulu Repeater", -1 } };
+        { "NH-MANCH", 0 }, { "Burns Hill Repeater", 2 }, { "HUD-Alpine-RPT", -1 }, { "Zulu Repeater", 1 } };
       for (const auto& e : kAb) {
         ContactInfo c{};
         demoKey(e.name, c.id.pub_key);
