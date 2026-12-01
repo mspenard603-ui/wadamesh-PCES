@@ -254,7 +254,10 @@ What it does:
    A target counts only if all of these hold:
    - it has a stored route (there are no discovery floods);
    - PCES answers PATH BOTH WAYS (op 3) for it;
-   - that path differs from the stored route.
+   - that path differs from the stored route. If the stored route was installed by PCES
+     (an earlier Find Best Route), the default side is the route it replaced, as in
+     the route benchmark. The CSV records `default_src=pre-pces`. If the route it
+     replaced was a flood, the target is skipped.
 
    PCES stations' own identities are skipped. Each skip is logged with its reason.
    The first hop asked from is NH-MANCH when it is a contact; otherwise it is Find Best
@@ -284,8 +287,9 @@ What it does:
    Any key, or the card's Stop button, ends the run after the current trace. If the
    screen is dark, the first touch only wakes it; a key works either way. At the end
    the card shows "done" with the totals, and nothing more is sent.
-7. **Runs once.** A run that sent anything writes `/pces/autobench.done`, and later
-   boots don't run again. To run again, create `/pces/autobench.go` (any content). It is
+7. **Runs once per build.** A run that sent anything writes `/pces/autobench.done`
+   holding the build id. Later boots of the same build don't run again; a newly
+   flashed build runs once. To run again, create `/pces/autobench.go` (any content). It is
    removed when the run starts.
 
 While the autobench runs, the normal automatic traffic is off in this build: the

@@ -1616,15 +1616,33 @@ void pcesAbAnswer(bool ok) {
   auto& d = s_pces->cmp[0]; auto& p = s_pces->cmp[1];
   memset(s_pces->cmp, 0, sizeof s_pces->cmp);
   d.len = t->out_path_len; memcpy(d.path, t->out_path, MAX_PATH_SIZE);
+  // A route PCES installed earlier (Find Best Route) is not MeshCore's default: compare
+  // against the route it replaced, as the route benchmark does.
+  bool was_pces = false;
+  if (const PcesAccepted* acc = pcesAcceptedFor(t->id.pub_key)) {
+    if (acc->new_len == t->out_path_len &&
+        memcmp(acc->new_path, t->out_path, (size_t)(t->out_path_len & 63) * ((t->out_path_len >> 6) + 1)) == 0) {
+      if (pcesFloods(acc->old_len)) {
+        pcesAbLog("skip %s: its stored route was installed by PCES and the one before it was a flood (no discovery in this run)", t->name);
+        return;
+      }
+      d.len = acc->old_len; memcpy(d.path, acc->old_path, MAX_PATH_SIZE);
+      was_pces = true;
+    }
+  }
   p.len = (uint8_t)(((s_pces->plan.width - 1) << 6) | s_pces->route_hops);
   memcpy(p.path, s_pces->route, (size_t)s_pces->route_hops * s_pces->plan.width);
-  if (pcesSameRoute(d, p)) { pcesAbLog("skip %s: PCES path equals the stored route", t->name); return; }
+  if (pcesSameRoute(d, p)) {
+    char dr0[64]; pcesFmtRoute(d.path, d.len & 63, (d.len >> 6) + 1, dr0, sizeof dr0);
+    pcesAbLog("skip %s: PCES path equals the %s route (%s)", t->name, was_pces ? "pre-PCES" : "stored", dr0);
+    return;
+  }
   // Run its rounds through the route benchmark: 25 per route, ABBA, 30 s apart.
   const PP::PathAnswer& a = s_pces->ans;
   const uint8_t flags = a.flags;   // raw, as received
   snprintf(s_pces->bench_extra, sizeof s_pces->bench_extra,
-           "pces_metric=%u, pces_flags=0x%02X, pces_hops=%u, both_ways=1, build=%s",
-           (unsigned)a.metric, (unsigned)flags, (unsigned)(p.len & 63), kAbBuild);   // hops = relays traced
+           "pces_metric=%u, pces_flags=0x%02X, pces_hops=%u, both_ways=1, default_src=%s, build=%s",
+           (unsigned)a.metric, (unsigned)flags, (unsigned)(p.len & 63), was_pces ? "pre-pces" : "stored", kAbBuild);   // hops = relays traced
   s_pces->bench_abba = true;
   s_pces->bench_rounds_i = 1;   // 25
   s_pces->bench_gap_i = 1;      // 30 s
@@ -1647,7 +1665,9 @@ void pcesAbTick(uint32_t now) {
       s_ab.phase = AB_CHECK;
       char done[64];
       const bool go = pcesFileExists("/pces/autobench.go");
-      const bool ran = pcesFileRead("/pces/autobench.done", done, sizeof done) > 0;
+      const int dn = pcesFileRead("/pces/autobench.done", done, sizeof done - 1);
+      if (dn > 0) done[dn] = 0;
+      const bool ran = dn > 0 && strcmp(done, kAbBuild) == 0;   // a new build runs once more
       if (ran && !go) { s_ab.phase = AB_DONE; snprintf(s_ab.msg, sizeof s_ab.msg, "%s",
           TR("Autobench already ran (/pces/autobench.done). Create /pces/autobench.go to run again.")); return; }
       if (go) pcesFileRemove("/pces/autobench.go");
