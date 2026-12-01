@@ -76,7 +76,7 @@ static const uint8_t  kPcesBenchRounds[]  = { 10, 25, 50, 100 };   // per route
 static const uint8_t  kPcesBenchGapS[]    = { 15, 30, 60 };        // between traces
 static constexpr uint32_t kPcesDiscoverWaitMs = 30000;   // a flooded discovery's reply
 
-enum PcesRun : uint8_t { PRUN_NONE = 0, PRUN_TEST, PRUN_INFO, PRUN_AUTO };
+enum PcesRun : uint8_t { PRUN_NONE = 0, PRUN_TEST, PRUN_INFO, PRUN_AUTO, PRUN_AB };   // PRUN_AB: autobench ask
 // What the run waits for / does next.
 enum PcesStep : uint8_t { PST_IDLE = 0, PST_LOGIN_WAIT, PST_INFO_SEND, PST_INFO_WAIT, PST_PATH_SEND, PST_PATH_WAIT };
 enum PcesView : uint8_t { PV_MAIN = 0, PV_PICK };
@@ -173,6 +173,8 @@ struct PcesState {
   uint32_t cmp_next_at, cmp_t0;
   uint8_t  bench_rounds_i, bench_gap_i;  // index into kPcesBenchRounds / kPcesBenchGapS
   char     bench_csv[64];                // the CSV this run appends to ("" = not saved)
+  bool     bench_abba;                   // order ABBA (default, pces, pces, default, ...) not ABAB
+  char     bench_extra[200];             // appended to the CSV header comment ("" = none)
   bool     state_loaded;                 // accepted routes + markers restored after boot
   bool     server_readded;               // the saved server was put back into contacts
   bool     server_info_ok;               // its name/type are stored with it
@@ -200,12 +202,21 @@ void pcesBack();     // fwd
 void pcesInstall(bool backed);   // fwd
 void pcesCompareTick(uint32_t now);   // fwd
 void pcesBenchMissed();              // fwd
+#if PCES_AUTOBENCH
+void pcesAbTick(uint32_t now);       // fwd
+lv_obj_t* pcesText(lv_obj_t* parent, const char* text, const lv_font_t* f, uint32_t color);   // fwd
+void pcesAbAnswer(bool ok);          // fwd
+bool pcesAbStopping();               // fwd
+void pcesAbTraceSent();              // fwd
+void pcesAbLog(const char* fmt, ...);   // fwd
+#endif
 void pcesBadgesChanged();            // fwd
 const PcesAccepted* pcesAcceptedFor(const uint8_t* pub);   // fwd
 void pcesSendLogin();                // fwd
 void pcesMoveBaseline(const ContactInfo& srv);   // fwd
 void pcesSeedStart(const ContactInfo& t, bool log);   // fwd
 }  // namespace
+static void openPcesTool();          // fwd
 // Defined in UITask.cpp beside the UI data filesystem: appends a line to `path` (made
 // relative to the UI data root, directories created); `fresh` truncates first.
 static bool pcesCsvWrite(const char* path, const char* line, bool fresh);
@@ -950,6 +961,9 @@ bool pcesOnLoginResult(const ContactInfo& contact, bool success, uint8_t) {
       memcmp(contact.id.pub_key, s_pces->req_server, PUB_KEY_SIZE) != 0) return false;
   if (!success) {
     if (s_pces->run != PRUN_AUTO) pcesLog(SET_TONE_DANGER, "%s", TR("Login refused by the PCES server."));
+#if PCES_AUTOBENCH
+    if (s_pces->run == PRUN_AB) { pcesEndRun(); pcesAbAnswer(false); return true; }
+#endif
     pcesEndRun();
     return true;
   }
@@ -1020,6 +1034,9 @@ bool pcesOnBinaryReply(const ContactInfo& contact, const uint8_t* data, size_t l
   // PATH
   const bool ok = PP::decodePath(data, len, s_pces->plan.width, s_pces->ans);
   if (ok) s_pces->route_hops = PP::routeFromAnswer(s_pces->plan, s_pces->ans, s_pces->route);
+#if PCES_AUTOBENCH
+  if (s_pces->run == PRUN_AB) { pcesEndRun(); pcesAbAnswer(ok && s_pces->route_hops >= 0); return true; }
+#endif
   if (s_pces->run == PRUN_AUTO) {
     if (ok && s_pces->route_hops >= 0) { pcesAutoAnswer(); pcesEndRun(); return true; }
     if (!pcesNextPathRequest()) pcesEndRun();   // PCES has nothing from that first hop: the next request
@@ -1101,6 +1118,9 @@ void pcesTimerCb(lv_timer_t*) {
         if (s_pces->run != PRUN_AUTO)
           pcesLog(SET_TONE_WARN, TR("No answer from PCES after %u tries: check the station is in range and running."),
                   (unsigned)kPcesMaxAttempts);
+#if PCES_AUTOBENCH
+        if (s_pces->run == PRUN_AB) { pcesAbLog("no answer from PCES after %u tries", (unsigned)kPcesMaxAttempts); pcesEndRun(); pcesAbAnswer(false); break; }
+#endif
         pcesEndRun();
       }
       break;
@@ -1118,6 +1138,8 @@ void pcesTimerCb(lv_timer_t*) {
           pcesBuildPath(s_pces->hops[s_pces->hop_i].hop, s_pces->width, s_pces->b, s_pces->blen, s_pces->b_is_contact);
         else if (s_pces->run == PRUN_AUTO)   // the best path from a first hop to the station itself
           pcesBuildPath(s_pces->hops[s_pces->hop_i].hop, s_pces->width, nullptr, 0, false);
+        else if (s_pces->run == PRUN_AB)     // autobench: PATH BOTH WAYS from the first hop to the target
+          pcesBuildPath(s_pces->hops[0].hop, s_pces->width, s_pces->b, s_pces->blen, true);
         if (pcesSend(PST_PATH_WAIT)) {
           if (s_pces->run == PRUN_TEST) {
             char a[12], b[20];
@@ -1140,9 +1162,15 @@ void pcesTimerCb(lv_timer_t*) {
     else pcesLog(SET_TONE_WARN, "%s", TR("Trace: no reply in 20 s. A hop on this route may not be reachable."));
   }
   pcesCompareTick(now);
+#if PCES_AUTOBENCH
+  // The autobench build transmits only its own run: no automatic asks, move re-asks or
+  // return-path seeds (nothing is installed, so there is nothing to seed).
+  pcesAbTick(now);
+#else
   pcesSeedTick(now);
   if (s_pces->run == PRUN_NONE && s_pces->seed_step == 0) pcesAutoTick();
   if (s_pces->run == PRUN_NONE && s_pces->seed_step == 0) pcesMoveTick(now);
+#endif
   if (s_pces->dirty) { s_pces->dirty = false; if (s_pces->open) pcesRender(); }
 }
 
@@ -1221,6 +1249,12 @@ bool pcesCmpRoutes(const ContactInfo& t, uint8_t* dlen, uint8_t* dpath, uint8_t*
 bool pcesFloods(uint8_t len) { return len == OUT_PATH_UNKNOWN || !mesh::Packet::isValidPathLen(len); }
 uint8_t pcesBenchRounds() { return kPcesBenchRounds[s_pces->bench_rounds_i % (sizeof kPcesBenchRounds)]; }
 uint32_t pcesBenchGapMs() { return 1000u * kPcesBenchGapS[s_pces->bench_gap_i % (sizeof kPcesBenchGapS)]; }
+// Which route turn i samples: 0 default, 1 PCES. ABAB, or ABBA blocks (D P P D ...).
+int pcesBenchSide(uint32_t i) {
+  if (!s_pces->bench_abba) return (int)(i & 1);
+  const uint32_t r = i % 4;
+  return (r == 1 || r == 2) ? 1 : 0;
+}
 
 void pcesBenchCsvSample(int side, const PcesSample& sm, const char* hops_txt) {
   if (!s_pces->bench_csv[0]) return;
@@ -1263,14 +1297,20 @@ void pcesBenchBegin() {
   s_pces->cmp_next_at = (int32_t)(floor_at - millis()) > 0 ? floor_at : millis();
   // CSV: /pces/bench-<clock>.csv, a commented header, then one row per sample.
   const uint32_t now_s = the_mesh.getRTCClock() ? the_mesh.getRTCClock()->getCurrentTime() : 0;
-  snprintf(s_pces->bench_csv, sizeof s_pces->bench_csv, "/pces/bench-%lu.csv", (unsigned long)(now_s ? now_s : millis() / 1000));
-  char dr[64], pr[64], head[300];
+  {
+    unsigned long stamp = now_s ? now_s : millis() / 1000;
+    snprintf(s_pces->bench_csv, sizeof s_pces->bench_csv, "/pces/bench-%lu.csv", stamp);
+    for (int k = 0; k < 20 && pcesFileExists(s_pces->bench_csv); ++k)   // never append to an older run
+      snprintf(s_pces->bench_csv, sizeof s_pces->bench_csv, "/pces/bench-%lu.csv", ++stamp);
+  }
+  char dr[64], pr[64], head[520];
   pcesFmtRoute(d.path, d.len & 63, (d.len >> 6) + 1, dr, sizeof dr);
   pcesFmtRoute(p.path, p.len & 63, (p.len >> 6) + 1, pr, sizeof pr);
   snprintf(head, sizeof head,
-           "# PCES route benchmark: target=%s, default=%s, pces=%s, rounds=%u per route, gap=%lu s, epoch=%lu\n"
+           "# PCES route benchmark: target=%s, default=%s, pces=%s, rounds=%u per route, gap=%lu s, epoch=%lu%s%s\n"
            "seq,ms,route,delivered,rtt_ms,weakest_snr_db,hop_snrs_db\n",
-           pcesName(*t), dr, pr, (unsigned)pcesBenchRounds(), (unsigned long)(pcesBenchGapMs() / 1000), (unsigned long)now_s);
+           pcesName(*t), dr, pr, (unsigned)pcesBenchRounds(), (unsigned long)(pcesBenchGapMs() / 1000), (unsigned long)now_s,
+           s_pces->bench_extra[0] ? ", " : "", s_pces->bench_extra);
   if (!pcesCsvWrite(s_pces->bench_csv, head, true)) s_pces->bench_csv[0] = 0;
   s_pces->dirty = true;
 }
@@ -1322,10 +1362,10 @@ void pcesBenchGapCb(lv_event_t* e) {
 }
 // A trace the benchmark sent got no answer in time.
 void pcesBenchMissed() {
-  PcesCmpSide& side = s_pces->cmp[(s_pces->cmp_i - 1) & 1];
+  PcesCmpSide& side = s_pces->cmp[pcesBenchSide(s_pces->cmp_i - 1)];
   PcesSample sm{0, 0, 0};
   if (side.sent > 0 && side.sent <= kPcesBenchMax) side.s[side.sent - 1] = sm;
-  pcesBenchCsvSample((s_pces->cmp_i - 1) & 1, sm, nullptr);
+  pcesBenchCsvSample(pcesBenchSide(s_pces->cmp_i - 1), sm, nullptr);
   s_pces->cmp_waiting = false;
   s_pces->dirty = true;
 }
@@ -1345,11 +1385,14 @@ void pcesCompareTick(uint32_t now) {
     return;
   }
   if (!s_pces->cmp_active || s_pces->cmp_waiting) return;
+#if PCES_AUTOBENCH
+  if (pcesAbStopping()) { s_pces->cmp_active = false; s_pces->cmp_done = true; s_pces->dirty = true; return; }
+#endif
   if (s_pces->cmp_i >= 2u * pcesBenchRounds()) { s_pces->cmp_active = false; s_pces->cmp_done = true; s_pces->dirty = true; return; }
   if ((int32_t)(now - s_pces->cmp_next_at) < 0 || pcesTraceBusy()) return;
   ContactInfo* t = the_mesh.lookupContactByPubKey(s_pces->cmp_for, PUB_KEY_SIZE);
   if (!t) { s_pces->cmp_active = false; s_pces->cmp_done = true; s_pces->dirty = true; return; }
-  const int which = s_pces->cmp_i & 1;
+  const int which = pcesBenchSide(s_pces->cmp_i);
   PcesCmpSide& side = s_pces->cmp[which];
   const char* why = nullptr;
   const uint32_t tag = pcesTraceAlong(*t, side.len, side.path, &why);
@@ -1357,6 +1400,9 @@ void pcesCompareTick(uint32_t now) {
   s_pces->cmp_next_at = now + pcesBenchGapMs();
   if (side.sent < kPcesBenchMax) side.sent++;
   if (!tag) { pcesBenchMissed(); s_pces->cmp_waiting = false; return; }   // not sent counts as not back
+#if PCES_AUTOBENCH
+  pcesAbTraceSent();
+#endif
   s_pces->trace_tag = tag; s_pces->trace_ms = now; s_pces->trace_last_ms = now;
   s_pces->cmp_waiting = true;
   s_pces->dirty = true;
@@ -1367,7 +1413,7 @@ bool pcesOnTraceResult(uint32_t tag, int8_t their_snr, int8_t our_snr, uint8_t e
   s_pces->trace_tag = 0;
   const uint32_t rtt = millis() - s_pces->trace_ms;
   if (s_pces->cmp_waiting) {   // a benchmark trace: record the sample
-    const int which = (s_pces->cmp_i - 1) & 1;
+    const int which = pcesBenchSide(s_pces->cmp_i - 1);
     PcesCmpSide& side = s_pces->cmp[which];
     int8_t w = their_snr < our_snr ? their_snr : our_snr;
     char hops[96]; size_t o = snprintf(hops, sizeof hops, "%.2f", their_snr / 4.0);
@@ -1396,6 +1442,293 @@ bool pcesOnTraceResult(uint32_t tag, int8_t their_snr, int8_t our_snr, uint8_t e
   pcesLog(SET_TONE_OK, "%s", line);
   return true;
 }
+
+#if PCES_AUTOBENCH
+// ---- PCES autobench: a one-off unattended route benchmark at boot (PCES_AUTOBENCH builds) --
+// Mike's request via the Commsol session (2026-12-01): from where the T-Deck sits (next to
+// NH-MANCH), confirm "PCES route vs stored route" on targets chosen by a fixed rule, with
+// ABBA ordering. Never built into the normal firmware.
+//  1. Waits until the PCES server's advert (marker 0xC5xx, PCES bit) is heard live; gives
+//     up after 10 min.
+//  2. Targets, by a fixed rule logged at the top of the run log: Mike's six earlier
+//     repeaters first, then other repeater contacts in key order, up to 10 targets. A
+//     target qualifies only if it has a stored fixed route, PCES answers PATH BOTH WAYS
+//     (op 3) for it, and that path differs from the stored route. No discovery floods.
+//  3. Per target: one PATH BOTH WAYS ask right before its rounds (used as given, stale
+//     flag recorded), then 25 traces per route, ABBA, 30 s apart, 20 s timeout, through
+//     the route benchmark. Nothing is installed; the contact is left as it was.
+//  4. One CSV per target (the benchmark's format, plus pces_metric, pces_flags, pces_hops,
+//     both_ways, build) and one run log.
+//  5. Budget: at most 10 PCES asks (each up to 3 tries on no answer), 600 traces in all.
+//  6. Done: "done" and totals on screen, nothing more sent. Runs once per build: the run
+//     writes /pces/autobench.done; create /pces/autobench.go (any content) to run again.
+#ifndef PCES_BUILD_ID
+#define PCES_BUILD_ID "unknown"
+#endif
+static const char* const kAbBuild = PCES_BUILD_ID " " __DATE__ " " __TIME__;
+static const char* const kAbNamed[] = { "Signals.2.NoWeare", "HUD-Alpine-RPT", "Periwig South",
+                                        "Burns Hill Repeater", "PNMC-Pawt.N.-MC-R", "NH-NASH-Greeley" };
+static constexpr int      kAbMaxTargets  = 10;
+static constexpr int      kAbMaxAsks     = 10;
+static constexpr uint32_t kAbMaxTraces   = 600;
+static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
+enum AbPhase : uint8_t { AB_OFF = 0, AB_CHECK, AB_WAIT_SERVER, AB_NEXT, AB_ASKING, AB_RUNNING, AB_DONE };
+struct PcesAb {
+  uint8_t  phase;
+  uint32_t t0, deadline;
+  uint16_t cand[64]; int n_cand, cand_i;   // contact indexes, in the fixed order
+  int      targets, asks;
+  uint32_t traces;
+  int      back[2], sent[2];              // run totals, 0 default / 1 PCES
+  bool     stop;
+  char     log[48];
+  char     msg[120];
+  char     tname[40];
+};
+PcesAb s_ab;
+
+void pcesAbLog(const char* fmt, ...) {
+  char line[400];
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(line, sizeof line - 1, fmt, ap);
+  va_end(ap);
+  strncat(line, "\n", sizeof line - strlen(line) - 1);
+  if (s_ab.log[0]) pcesCsvWrite(s_ab.log, line, false);
+}
+bool pcesAbStopping() { return s_ab.stop || s_ab.traces >= kAbMaxTraces; }
+void pcesAbTraceSent() { s_ab.traces++; }
+bool pcesAbKey() {
+  if (s_ab.phase == AB_OFF || s_ab.phase == AB_DONE || s_ab.stop) return false;
+  s_ab.stop = true;
+  snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Stopping after the current trace..."));
+  if (s_pces) s_pces->dirty = true;
+  return true;
+}
+void pcesAbFinish(const char* why) {
+  s_ab.phase = AB_DONE;
+  snprintf(s_ab.msg, sizeof s_ab.msg, "%s", why);
+  pcesAbLog("# done: %s. targets=%d asks=%d traces=%lu default=%d/%d pces=%d/%d", why, s_ab.targets, s_ab.asks,
+            (unsigned long)s_ab.traces, s_ab.back[0], s_ab.sent[0], s_ab.back[1], s_ab.sent[1]);
+  // No second run on the next boot -- unless nothing was sent at all (the server was never
+  // heard): then the next boot tries again.
+  if (s_ab.asks > 0) pcesCsvWrite("/pces/autobench.done", kAbBuild, true);
+  if (s_pces) s_pces->dirty = true;
+}
+// The fixed target order: the named six (where present, repeaters), then the other
+// repeater contacts by public key.
+void pcesAbOrder() {
+  s_ab.n_cand = 0;
+  const uint32_t n = the_mesh.getNumContacts();
+  for (const char* want : kAbNamed)
+    for (uint32_t i = 0; i < n && s_ab.n_cand < 64; ++i) {
+      ContactInfo c;
+      if (the_mesh.getContactByIdx(i, c) && c.type == ADV_TYPE_REPEATER && strcasecmp(c.name, want) == 0) {
+        s_ab.cand[s_ab.n_cand++] = (uint16_t)i; break;
+      }
+    }
+  const int named = s_ab.n_cand;
+  for (int pass = 0; pass < 64 && s_ab.n_cand < 64; ++pass) {   // the next smallest key each pass
+    int best = -1; ContactInfo bc;
+    for (uint32_t i = 0; i < n; ++i) {
+      ContactInfo c;
+      if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER) continue;
+      bool taken = false;
+      for (int k = 0; k < s_ab.n_cand; ++k) if (s_ab.cand[k] == i) taken = true;
+      if (taken) continue;
+      if (best >= 0 && memcmp(c.id.pub_key, bc.id.pub_key, PUB_KEY_SIZE) >= 0) continue;
+      best = (int)i; bc = c;
+    }
+    if (best < 0) break;
+    s_ab.cand[s_ab.n_cand++] = (uint16_t)best;
+  }
+  pcesAbLog("# order: %d named (of 6) first, then %d other repeaters by key", named, s_ab.n_cand - named);
+}
+// The first hop for the ask: NH-MANCH (the T-Deck sits next to it) when it is a contact,
+// else the Find Best Route candidates' first. Width = the target's stored route's.
+bool pcesAbFirstHop(const ContactInfo& t) {
+  const uint32_t n = the_mesh.getNumContacts();
+  for (uint32_t i = 0; i < n; ++i) {
+    ContactInfo c;
+    if (the_mesh.getContactByIdx(i, c) && c.type == ADV_TYPE_REPEATER && strcasecmp(c.name, "NH-MANCH") == 0) {
+      s_pces->n_hops = 1;
+      memcpy(s_pces->hops[0].hop, c.id.pub_key, s_pces->width);
+      snprintf(s_pces->hops[0].name, sizeof s_pces->hops[0].name, "%s", c.name);
+      return true;
+    }
+  }
+  memcpy(s_pces->hop_exclude, t.id.pub_key, PUB_KEY_SIZE);
+  s_pces->hop_exclude_set = true;
+  pcesFindFirstHops(t);
+  return s_pces->n_hops > 0;
+}
+// Next candidate: check the local rule, then ask PCES (one ask, PATH BOTH WAYS).
+void pcesAbNext() {
+  if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
+  if (s_ab.targets >= kAbMaxTargets) { pcesAbFinish("10 targets done"); return; }
+  if (s_ab.traces >= kAbMaxTraces) { pcesAbFinish("trace cap (600) reached"); return; }
+  if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (10) used"); return; }
+  ContactInfo* srv = pcesServer();
+  if (!srv) { pcesAbFinish("PCES server no longer a contact"); return; }
+  while (s_ab.cand_i < s_ab.n_cand) {
+    ContactInfo t;
+    const int ci = s_ab.cand[s_ab.cand_i++];
+    if (!the_mesh.getContactByIdx((uint32_t)ci, t)) continue;
+    if (memcmp(t.id.pub_key, srv->id.pub_key, PUB_KEY_SIZE) == 0 || PP::isCommsolNode(the_mesh.advertFeat1(t.id.pub_key))) {
+      pcesAbLog("skip %s: a PCES station's own identity", t.name); continue;
+    }
+    if (!pcesHasPath(t)) { pcesAbLog("skip %s: no stored route (no discovery flood in this run)", t.name); continue; }
+    s_pces->width = (uint8_t)((t.out_path_len >> 6) + 1);
+    if (s_pces->width > PP::MAX_WIDTH) { pcesAbLog("skip %s: stored route uses %u-byte hashes", t.name, (unsigned)s_pces->width); continue; }
+    if (!pcesAbFirstHop(t)) { pcesAbLog("skip %s: no first hop known", t.name); continue; }
+    // Ask: B = the target itself (a repeater), A = the first hop, PATH BOTH WAYS.
+    memcpy(s_pces->target, t.id.pub_key, PUB_KEY_SIZE);
+    memcpy(s_pces->answer_for, t.id.pub_key, PUB_KEY_SIZE);
+    s_pces->b_is_contact = true;
+    memcpy(s_pces->b, t.id.pub_key, 4); s_pces->blen = 4;
+    s_pces->ask_both = true;
+    s_pces->hop_i = 0;
+    s_pces->ans = PP::PathAnswer();   // no answer from an earlier ask can count for this one
+    s_pces->route_hops = -1;
+    snprintf(s_ab.tname, sizeof s_ab.tname, "%s", t.name);
+    s_ab.asks++;
+    s_ab.phase = AB_ASKING;
+    char hx[12]; pcesHex(s_pces->hops[0].hop, s_pces->width, hx, sizeof hx);
+    snprintf(s_ab.msg, sizeof s_ab.msg, TR("Asking PCES for %s (from %s)..."), t.name, hx);
+    pcesBegin(PRUN_AB, srv, PST_PATH_SEND);
+    s_pces->dirty = true;
+    return;
+  }
+  pcesAbFinish("no more candidate targets");
+}
+// The ask's answer (or its failure).
+void pcesAbAnswer(bool ok) {
+  if (s_ab.phase != AB_ASKING) return;
+  ContactInfo* t = the_mesh.lookupContactByPubKey(s_pces->answer_for, PUB_KEY_SIZE);
+  s_ab.phase = AB_NEXT;
+  if (!t) { pcesAbLog("skip %s: target gone", s_ab.tname); return; }
+  if (ok && !s_pces->ans.both_ways) ok = false;   // only a PATH BOTH WAYS answer qualifies
+  if (s_ab.stop) { pcesAbLog("stop before %s's rounds (key)", t->name); return; }
+  if (!ok) {
+    pcesAbLog("skip %s: no PATH BOTH WAYS answer (%s)", t->name,
+              s_pces->ans.status == PP::ST_OK ? "answer does not start at the first hop" : PP::statusText(s_pces->ans.status));
+    return;
+  }
+  auto& d = s_pces->cmp[0]; auto& p = s_pces->cmp[1];
+  memset(s_pces->cmp, 0, sizeof s_pces->cmp);
+  d.len = t->out_path_len; memcpy(d.path, t->out_path, MAX_PATH_SIZE);
+  p.len = (uint8_t)(((s_pces->plan.width - 1) << 6) | s_pces->route_hops);
+  memcpy(p.path, s_pces->route, (size_t)s_pces->route_hops * s_pces->plan.width);
+  if (pcesSameRoute(d, p)) { pcesAbLog("skip %s: PCES path equals the stored route", t->name); return; }
+  // Run its rounds through the route benchmark: 25 per route, ABBA, 30 s apart.
+  const PP::PathAnswer& a = s_pces->ans;
+  const uint8_t flags = a.flags;   // raw, as received
+  snprintf(s_pces->bench_extra, sizeof s_pces->bench_extra,
+           "pces_metric=%u, pces_flags=0x%02X, pces_hops=%u, both_ways=1, build=%s",
+           (unsigned)a.metric, (unsigned)flags, (unsigned)(p.len & 63), kAbBuild);   // hops = relays traced
+  s_pces->bench_abba = true;
+  s_pces->bench_rounds_i = 1;   // 25
+  s_pces->bench_gap_i = 1;      // 30 s
+  memcpy(s_pces->cmp_for, t->id.pub_key, PUB_KEY_SIZE);
+  s_pces->cmp_done = false;
+  pcesBenchBegin();
+  if (!s_pces->cmp_active) { pcesAbLog("skip %s: %s", t->name, s_pces->bench_msg); return; }
+  s_ab.targets++;
+  char dr[64], pr[64];
+  pcesFmtRoute(d.path, d.len & 63, (d.len >> 6) + 1, dr, sizeof dr);
+  pcesFmtRoute(p.path, p.len & 63, (p.len >> 6) + 1, pr, sizeof pr);
+  pcesAbLog("target %d: %s default=%s pces=%s metric=%u flags=0x%02X csv=%s", s_ab.targets, t->name, dr, pr,
+            (unsigned)a.metric, (unsigned)flags, s_pces->bench_csv);
+  snprintf(s_ab.msg, sizeof s_ab.msg, TR("Tracing: default %s vs PCES %s"), dr, pr);
+  s_ab.phase = AB_RUNNING;
+}
+void pcesAbTick(uint32_t now) {
+  switch (s_ab.phase) {
+    case AB_OFF: {   // first tick after boot: run, or not
+      s_ab.phase = AB_CHECK;
+      char done[64];
+      const bool go = pcesFileExists("/pces/autobench.go");
+      const bool ran = pcesFileRead("/pces/autobench.done", done, sizeof done) > 0;
+      if (ran && !go) { s_ab.phase = AB_DONE; snprintf(s_ab.msg, sizeof s_ab.msg, "%s",
+          TR("Autobench already ran (/pces/autobench.done). Create /pces/autobench.go to run again.")); return; }
+      if (go) pcesFileRemove("/pces/autobench.go");
+      s_ab.t0 = now;
+      s_ab.deadline = now + kAbWaitMs;
+      const uint32_t now_s = the_mesh.getRTCClock() ? the_mesh.getRTCClock()->getCurrentTime() : 0;
+      snprintf(s_ab.log, sizeof s_ab.log, "/pces/autobench-%lu.log", (unsigned long)(now_s ? now_s : now / 1000));
+      pcesCsvWrite(s_ab.log, "", true);
+      pcesAbLog("# PCES autobench, build %s, epoch %lu", kAbBuild, (unsigned long)now_s);
+      pcesAbLog("# rule: named six first (Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill Repeater, "
+                "PNMC-Pawt.N.-MC-R, NH-NASH-Greeley), then other repeater contacts by key; up to %d targets. "
+                "Qualifies: stored route, PATH BOTH WAYS answered, differs from the stored route. No floods.", kAbMaxTargets);
+      pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; caps: %d PCES asks, %lu traces",
+                kAbMaxAsks, (unsigned long)kAbMaxTraces);
+      s_ab.phase = AB_WAIT_SERVER;
+      snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Waiting to hear the PCES server's advert (up to 10 min)..."));
+      openPcesTool();
+      return;
+    }
+    case AB_WAIT_SERVER: {
+      if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
+      pcesFindServer();
+      ContactInfo* srv = pcesServer();
+      if (srv && the_mesh.uiPcesHeardMs(srv->id.pub_key)) {
+        pcesAbLog("# server %s heard after %lu s", srv->name, (unsigned long)((now - s_ab.t0) / 1000));
+        pcesAbOrder();
+        s_ab.phase = AB_NEXT;
+        return;
+      }
+      if ((int32_t)(now - s_ab.deadline) >= 0) pcesAbFinish("the PCES server's advert was not heard in 10 min: nothing sent");
+      return;
+    }
+    case AB_NEXT:
+      if (s_pces->run == PRUN_NONE && !s_pces->cmp_active) pcesAbNext();
+      return;
+    case AB_ASKING:   // the run ended without an answer callback (e.g. the login was never sent)
+      if (s_pces->run == PRUN_NONE) { s_pces->ans.status = PP::ST_MALFORMED; pcesAbAnswer(false); }
+      return;
+    case AB_RUNNING:
+      if (s_pces->cmp_done && !s_pces->cmp_active) {
+        for (int k = 0; k < 2; ++k) { s_ab.back[k] += s_pces->cmp[k].back; s_ab.sent[k] += s_pces->cmp[k].sent; }
+        pcesAbLog("done %s: default %u/%u, pces %u/%u", s_ab.tname, (unsigned)s_pces->cmp[0].back, (unsigned)s_pces->cmp[0].sent,
+                  (unsigned)s_pces->cmp[1].back, (unsigned)s_pces->cmp[1].sent);
+        s_pces->cmp_done = false;
+        s_ab.phase = AB_NEXT;
+      }
+      return;
+    default:
+      return;
+  }
+}
+// The status card at the top of the PCES page.
+void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
+  if (s_ab.phase == AB_OFF) return;
+  lv_obj_t* c = setCardIn(page, TR("Autobench (one-off build)"));
+  pcesText(c, s_ab.msg, &g_font_12, s_ab.phase == AB_DONE ? COLOR_STATUS_OK : COLOR_STATUS_INFO);
+  if (s_ab.phase == AB_RUNNING || s_ab.phase == AB_ASKING) {
+    snprintf(buf, cap, TR("Target %d: %s"), s_ab.targets + (s_ab.phase == AB_ASKING ? 1 : 0), s_ab.tname);
+    pcesText(c, buf, &g_font_semi_14, COLOR_TEXT);
+    if (s_ab.phase == AB_RUNNING) {
+      snprintf(buf, cap, TR("Round %u of %u"), (unsigned)s_pces->cmp_i, (unsigned)(2 * pcesBenchRounds()));
+      pcesText(c, buf, &g_font_12, COLOR_TEXT);
+      snprintf(buf, cap, TR("This target: default %u/%u back, PCES %u/%u back"),
+               (unsigned)s_pces->cmp[0].back, (unsigned)s_pces->cmp[0].sent, (unsigned)s_pces->cmp[1].back, (unsigned)s_pces->cmp[1].sent);
+      pcesText(c, buf, &g_font_12, COLOR_TEXT);
+    }
+  }
+  snprintf(buf, cap, TR("Run: %d targets, %lu traces; default %d/%d, PCES %d/%d back"), s_ab.targets, (unsigned long)s_ab.traces,
+           s_ab.back[0] + (s_ab.phase == AB_RUNNING ? s_pces->cmp[0].back : 0), s_ab.sent[0] + (s_ab.phase == AB_RUNNING ? s_pces->cmp[0].sent : 0),
+           s_ab.back[1] + (s_ab.phase == AB_RUNNING ? s_pces->cmp[1].back : 0), s_ab.sent[1] + (s_ab.phase == AB_RUNNING ? s_pces->cmp[1].sent : 0));
+  pcesText(c, buf, &g_font_12, COLOR_SUB);
+  if (s_ab.phase == AB_DONE) pcesText(c, TR("Done. Nothing more is sent."), &g_font_semi_14, COLOR_STATUS_OK);
+  else if (!s_ab.stop) {
+    setButton(c, UI_ICON_X, "Stop autobench", [](lv_event_t* e) {
+      if (lv_event_get_code(e) == LV_EVENT_CLICKED) pcesAbKey();
+    });
+    setNote(c, "Any key (or Stop) ends the run cleanly after the current trace; the CSVs are kept.");
+  }
+  if (s_ab.log[0]) { snprintf(buf, cap, TR("Log: %s"), s_ab.log); pcesText(c, buf, &g_font_12, COLOR_SUB); }
+}
+#endif  // PCES_AUTOBENCH
 
 // ---- page actions ----------------------------------------------------------------------------
 void pcesStartCb(lv_event_t* e) {
@@ -1609,6 +1942,9 @@ void pcesRenderMain() {
   const bool running = s_pces->run != PRUN_NONE;
   ContactInfo* t = pcesTarget();
 
+#if PCES_AUTOBENCH
+  pcesAbRenderCard(s_pces_page, buf, sizeof buf);
+#endif
   // Target and the run.
   lv_obj_t* card = setCardIn(s_pces_page, TR("Best path test"));
   if (t) {
@@ -1694,7 +2030,7 @@ void pcesRenderMain() {
           for (int i = 0; i < c.sent && i < kPcesBenchMax; ++i) if (c.s[i].ok) xs[n++] = c.s[i].weakest4 / 4.0;
           snr[k] = PST::summarize(xs, n, scratch);
           // A side still waiting on its last trace counts that one as pending, not lost.
-          const int done = c.sent - ((s_pces->cmp_waiting && ((s_pces->cmp_i - 1) & 1) == k) ? 1 : 0);
+          const int done = c.sent - ((s_pces->cmp_waiting && (pcesBenchSide(s_pces->cmp_i - 1)) == k) ? 1 : 0);
           double lo, hi; PST::wilson(c.back, done, &lo, &hi);
           if (done <= 0) { snprintf(buf, sizeof buf, "%s: %s", names[k], TR("no samples yet")); }
           else snprintf(buf, sizeof buf, TR("%s: delivered %u/%u = %.0f%% (95%% CI %.0f-%.0f%%)"), names[k],
@@ -1711,8 +2047,8 @@ void pcesRenderMain() {
         }
         // Differences, PCES minus default, with two-sided p.
         const PcesCmpSide& d = s_pces->cmp[0]; const PcesCmpSide& q = s_pces->cmp[1];
-        const int dn = d.sent - ((s_pces->cmp_waiting && ((s_pces->cmp_i - 1) & 1) == 0) ? 1 : 0);
-        const int qn = q.sent - ((s_pces->cmp_waiting && ((s_pces->cmp_i - 1) & 1) == 1) ? 1 : 0);
+        const int dn = d.sent - ((s_pces->cmp_waiting && (pcesBenchSide(s_pces->cmp_i - 1)) == 0) ? 1 : 0);
+        const int qn = q.sent - ((s_pces->cmp_waiting && (pcesBenchSide(s_pces->cmp_i - 1)) == 1) ? 1 : 0);
         if (dn > 0 && qn > 0) {
           double z, t1, t2, df1, df2;
           const double pd = PST::twoPropP(q.back, qn, d.back, dn, &z);

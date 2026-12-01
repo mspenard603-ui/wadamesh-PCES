@@ -229,6 +229,72 @@ servers are fixed stations, so only this device's movement counts. It needs a GP
 - At most one PCES request every **12 s**, so 5 a minute, matching the server's limit. The login doesn't count towards it.
 - PCES requests share the UI's single-flight request slot with status, telemetry and admin requests and never clobber them.
 
+## Autobench (one-off build, PCES_AUTOBENCH)
+
+A separate firmware that runs the route benchmark unattended at boot. It confirms
+"PCES route vs stored route" from where the T-Deck sits, next to NH-MANCH. It is
+never part of the normal build: the code is behind `#if PCES_AUTOBENCH`, and only its
+own env sets the flag:
+
+    pio run -e LilyGo_TDeck_companion_radio_touch_pces_autobench
+
+What it does:
+
+1. **Waits for the server.** At boot it opens the PCES page and waits until the PCES
+   server's advert (marker 0xC5xx with the PCES bit) has been heard live, for up to
+   10 min. If it isn't heard, the card says so and nothing is sent. The next boot then
+   tries again.
+2. **Picks targets by a fixed rule.** The rule is written at the top of the run log:
+   - first the named six: Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill
+     Repeater, PNMC-Pawt.N.-MC-R and NH-NASH-Greeley, wherever they are repeater
+     contacts;
+   - then the other repeater contacts, in public-key order;
+   - at most 10 targets.
+
+   A target counts only if all of these hold:
+   - it has a stored route (there are no discovery floods);
+   - PCES answers PATH BOTH WAYS (op 3) for it;
+   - that path differs from the stored route.
+
+   PCES stations' own identities are skipped. Each skip is logged with its reason.
+   The first hop asked from is NH-MANCH when it is a contact; otherwise it is Find Best
+   Route's first candidate.
+3. **Per target:**
+   - one PATH BOTH WAYS ask, right before the target's rounds. The answer is used as
+     given, even with the stale-leg flag set; the flag is recorded;
+   - then 25 traces per route, in ABBA blocks (default, PCES, PCES, default), 30 s
+     apart, each with a 20 s timeout;
+   - nothing is installed: the contact keeps its stored route.
+4. **Files**, all in `/pces/` on the SD card:
+   - **One CSV per target** (`bench-<epoch>.csv`). It uses the benchmark's format; the
+     header comment adds `pces_metric`, `pces_flags` (the raw flags byte),
+     `pces_hops` (relays in the PCES route), `both_ways=1` and `build`. Rows are written
+     as each trace ends.
+   - **One run log** (`autobench-<epoch>.log`): the rule, the order, each target and
+     skip, per-target tallies, and the totals.
+5. **Limits:**
+   - at most 10 PCES asks. A lost packet is retried up to 3 times within the same ask;
+   - at most 600 traces in all;
+   - no floods.
+6. **On screen:** a card at the top of the PCES page shows:
+   - the current target;
+   - the round, n of 50;
+   - this target's tally per route, and the run's tally.
+
+   Any key, or the card's Stop button, ends the run after the current trace. If the
+   screen is dark, the first touch only wakes it; a key works either way. At the end
+   the card shows "done" with the totals, and nothing more is sent.
+7. **Runs once.** A run that sent anything writes `/pces/autobench.done`, and later
+   boots don't run again. To run again, create `/pces/autobench.go` (any content). It is
+   removed when the run starts.
+
+While the autobench runs, the normal automatic traffic is off in this build: the
+automatic asks on a server advert, the move re-ask and the return-path seed. The
+simulator can rehearse it with demo repeaters:
+
+    cmake -S web -B build-ab -G Ninja -DCMAKE_CXX_FLAGS=-DPCES_AUTOBENCH=1 && ninja -C build-ab wadamesh-host
+    WADA_DATA_DIR=$(mktemp -d) WADA_DEMO_PCES=1 WADA_DEMO_PCES_AB=1 build-ab/wadamesh-host
+
 ## Code
 
 | File | What |

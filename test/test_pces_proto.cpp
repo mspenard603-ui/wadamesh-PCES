@@ -145,7 +145,7 @@ int main() {
     std::vector<uint8_t> r = hex("01 01 00 50 1D 06 02 3A 7D B4 1E");   // flags 0x06
     P::PathAnswer pa;
     assert(P::decodePath(r.data(), r.size(), 2, pa));
-    assert(pa.stale_leg && pa.ends_at_station && !pa.starts_at_station);
+    assert(pa.stale_leg && pa.ends_at_station && !pa.starts_at_station && pa.flags == 0x06);
     r = hex("01 01 00 50 1D 02 02 3A 7D B4 1E");                        // flags 0x02
     assert(P::decodePath(r.data(), r.size(), 2, pa) && !pa.stale_leg);
   }

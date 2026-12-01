@@ -124,6 +124,8 @@ public:
   // as a PCES server (0xC502) so the contact-list badge and auto-pick can be seen.
   uint16_t advertFeat1(const uint8_t pub_key[32]);
   uint32_t feat1Generation() const { return 0; }
+  // PCES_AUTOBENCH waits for the server's advert: the demo's PCES-marked station counts as heard.
+  uint32_t uiPcesHeardMs(const uint8_t pub_key[32]) { return (advertFeat1(pub_key) & 0xFF02) == 0xC502 ? 1u : 0u; }
   void uiSeedFeat1(const uint8_t*, uint16_t) {}
   int uiFeat1Markers(uint8_t (*)[4], uint16_t*, int) const { return 0; }
   // No raw adverts reach the browser build. WADA_DEMO_PCES_ADVERT=1 fakes one, 8 s after boot:

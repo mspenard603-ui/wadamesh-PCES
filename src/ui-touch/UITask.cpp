@@ -24498,6 +24498,9 @@ static bool raOverlayAboveClose();   // closes a popup opened over the app (defi
 #include "RepeaterAdminApp.h"
 // PCES route screen (Commsol path service): same translation-unit arrangement.
 static void contactsListMarkStale();   // defined with the contacts list below
+static bool pcesFileExists(const char* path);            // UI data FS helpers (defined below)
+static int  pcesFileRead(const char* path, char* out, size_t cap);
+static bool pcesFileRemove(const char* path);
 #include "PcesApp.h"
 
 // Toggle a contact's favorite state. Persists in NVS via TouchPrefsStore (the
@@ -57007,6 +57010,9 @@ static unsigned long s_hw_last_space_ms = 0;
 // — the on-screen keyboard's target, which is the chat composer directly or the
 // settings mirror textarea. No field open -> the key is ignored.
 static void handleHwKey(int key) {
+#if PCES_AUTOBENCH
+  if (pcesAbKey()) return;   // any key stops a running PCES autobench (after the current trace)
+#endif
   if (key != ' ') s_hw_last_space_ms = 0;
   if (!g_lv.keyboard) return;
 #if defined(TLORA_PAGER)
@@ -76293,6 +76299,29 @@ static bool uiDataFsReady() {
 // (SD-rooted stores prefix /meshcomod).
 static void pcesCsvFullPath(const char* rel, char* out, size_t cap) {
   snprintf(out, cap, "%s%s", s_ui_data_root, rel ? rel : "");
+}
+// Small file helpers for the PCES autobench's run flags (PCES_AUTOBENCH builds).
+static bool pcesFileExists(const char* path) {
+  if (!uiDataFsReady() || !path) return false;
+  char full[96]; pcesCsvFullPath(path, full, sizeof full);
+  return s_ui_data_fs->exists(full);
+}
+static int pcesFileRead(const char* path, char* out, size_t cap) {
+  if (!out || cap == 0) return 0;
+  out[0] = 0;
+  if (!uiDataFsReady() || !path) return 0;
+  char full[96]; pcesCsvFullPath(path, full, sizeof full);
+  File f = s_ui_data_fs->open(full, "r");
+  if (!f) return 0;
+  const int n = (int)f.read((uint8_t*)out, cap - 1);
+  f.close();
+  out[n > 0 ? n : 0] = 0;
+  return n > 0 ? n : 0;
+}
+static bool pcesFileRemove(const char* path) {
+  if (!uiDataFsReady() || !path) return false;
+  char full[96]; pcesCsvFullPath(path, full, sizeof full);
+  return s_ui_data_fs->remove(full);
 }
 static bool pcesCsvWrite(const char* path, const char* line, bool fresh) {
   if (!uiDataFsReady() || !path || !line) return false;

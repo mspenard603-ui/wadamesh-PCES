@@ -162,6 +162,28 @@ public:
         ev.beContact(c, false, 0);
       }
     }
+    // WADA_DEMO_PCES_AB=1 (with WADA_DEMO_PCES=1): repeaters for the PCES_AUTOBENCH build's
+    // dry run -- NH-MANCH direct (the first hop), two of the named targets behind Hilltop
+    // (stored routes PCES can improve on), and one with no stored route (skipped, no flood).
+    if (const char* ab = getenv("WADA_DEMO_PCES_AB"); ab && ab[0] == '1') {
+      struct { const char* name; int hops; } const kAb[] = {
+        { "NH-MANCH", 0 }, { "Burns Hill Repeater", 2 }, { "HUD-Alpine-RPT", 1 }, { "Zulu Repeater", -1 } };
+      for (const auto& e : kAb) {
+        ContactInfo c{};
+        demoKey(e.name, c.id.pub_key);
+        StrHelper::strncpy(c.name, e.name, sizeof(c.name));
+        c.type = ADV_TYPE_REPEATER;
+        c.last_advert_timestamp = c.lastmod = now - 600;
+        if (e.hops < 0) c.out_path_len = OUT_PATH_UNKNOWN;
+        else {
+          uint8_t k[PUB_KEY_SIZE];
+          static const char* const kVia[] = { "Hilltop Repeater", "Ridge Repeater" };
+          for (int h = 0; h < e.hops; ++h) { demoKey(kVia[h], k); memcpy(c.out_path + 2 * h, k, 2); }
+          c.out_path_len = (uint8_t)((1 << 6) | e.hops);
+        }
+        ev.beContact(c, false, 0);
+      }
+    }
     addChannel(0, "Public", nullptr);
     addChannel(1, "#emergency", "#emergency");
   }

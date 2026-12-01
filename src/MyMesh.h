@@ -1666,6 +1666,11 @@ private:
     // A PCES server's advert that reached us through relays: note the relay next to us
     // (the last hash a flood path carries) so the touch UI can ask that server for the
     // best path back to it (PcesApp.h, pcesServiceTick). Heard direct = nothing to ask.
+    if ((feat1 & 0xFF00) == 0xC500 && (feat1 & 0x0002)) {   // a PCES server, heard live (any route)
+      memcpy(&_pces_heard_pfx, id.pub_key, 4);
+      _pces_heard_ms = millis();
+      if (!_pces_heard_ms) _pces_heard_ms = 1;
+    }
     if ((feat1 & 0xFF00) == 0xC500 && (feat1 & 0x0002) && packet && packet->isRouteFlood()) {
       const uint8_t n = packet->getPathHashCount(), sz = packet->getPathHashSize();
       if (n > 0 && sz <= 3) {
@@ -1702,6 +1707,12 @@ private:
     ++_feat1_gen;   // the UI redraws badges and saves the markers (PcesApp.h)
   }
 public:
+  /** millis() when an advert carrying the PCES marker from this node was last heard live
+   *  (not restored from a save), or 0. One slot: the latest such node. */
+  uint32_t uiPcesHeardMs(const uint8_t pub_key[PUB_KEY_SIZE]) const {
+    uint32_t pfx; memcpy(&pfx, pub_key, 4);
+    return (_pces_heard_ms && pfx == _pces_heard_pfx) ? _pces_heard_ms : 0;
+  }
   /** Bumped whenever a node's feature-1 marker changes (PcesApp.h polls it). */
   uint32_t feat1Generation() const { return _feat1_gen; }
   /** Seed a marker saved before a reboot (does not bump the generation). */
@@ -1831,6 +1842,7 @@ private:
   bool     _feat1_known[kFeat1Slots] = {false};
   uint8_t  _feat1_next = 0;
   uint32_t _feat1_gen = 0;
+  uint32_t _pces_heard_pfx = 0, _pces_heard_ms = 0;   // uiPcesHeardMs
   static const int kPinnedMax = 16;
   uint32_t _pinned[kPinnedMax] = {0};   // uiPinRoute: 4-byte key prefixes, 0 = free
   uint32_t _pinned_fp[kPinnedMax] = {0};   // the pinned route's fingerprint

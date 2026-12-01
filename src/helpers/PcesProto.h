@@ -111,6 +111,7 @@ struct PathAnswer {
   bool    starts_at_station = false, ends_at_station = false;
   bool    both_ways = false;                 // a PATH BOTH WAYS answer: its reverse holds too
   bool    stale_leg = false;                 // flags bit 2: a leg not measured for 48 h
+  uint8_t flags = 0;                         // the flags byte as received
   uint8_t width = 0, hops = 0;
   uint8_t hop[MAX_HOPS * MAX_WIDTH] = {0};   // hops x width bytes, relays from A to B
 };
@@ -151,6 +152,7 @@ inline bool decodePath(const uint8_t* d, size_t len, uint8_t width, PathAnswer& 
   out.starts_at_station = (d[5] & 1) != 0;
   out.ends_at_station = (d[5] & 2) != 0;
   out.stale_leg = (d[5] & 4) != 0;
+  out.flags = d[5];
   out.width = width;
   out.hops = n;
   memcpy(out.hop, d + 7, (size_t)n * width);
