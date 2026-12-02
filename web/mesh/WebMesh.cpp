@@ -275,6 +275,10 @@ int MyMesh::uiDiscoverPath(ContactInfo& c) {
 bool MyMesh::uiTakeDiscoveredPath(uint8_t* len, uint8_t* path) {
   const char* e = getenv("WADA_DEMO_PCES");
   if (!_pd_armed || !e || e[0] != '1' || millis() - _pd_at < 2500) return false;
+  // WADA_DEMO_DISC_FAIL=N: the first N discoveries get no reply (the autobench's retries).
+  static int s_fail = -1;
+  if (s_fail < 0) { const char* f = getenv("WADA_DEMO_DISC_FAIL"); s_fail = f ? atoi(f) : 0; }
+  if (s_fail > 0) { --s_fail; _pd_armed = false; return false; }
   _pd_armed = false;
   ContactInfo* c = lookupContactByPubKey(_pd_pub, PUB_KEY_SIZE);
   if (!c) return false;

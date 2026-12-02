@@ -1473,7 +1473,9 @@ static constexpr int      kAbMaxTargets  = 10;
 static constexpr int      kAbMaxAsks     = 20;      // direct to the station next door: cheap
 static constexpr uint32_t kAbMaxTraces   = 600;
 static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
-static constexpr int      kAbMaxFloods   = 10;      // path discoveries (one flood each)
+static constexpr int      kAbMaxFloods   = 100;      // path discoveries (one flood each, retries included)
+static constexpr int      kAbDiscTries   = 10;      // discovery attempts per target
+static constexpr uint32_t kAbDiscRetryMs = 10000;   // pause before a retry
 static constexpr uint32_t kAbMaxAgeS     = 48u * 3600u;
 static constexpr uint32_t kAbDiscWaitMs  = 45000;   // a discovery's reply (a login across the mesh)   // other targets: advert heard this recently
 enum AbPhase : uint8_t { AB_OFF = 0, AB_CHECK, AB_WAIT_SERVER, AB_NEXT, AB_DISC_START, AB_DISCOVER, AB_ASKING, AB_RUNNING, AB_DONE };
@@ -1484,7 +1486,8 @@ struct PcesAb {
   int      targets, asks, floods;
   uint8_t  dlen; uint8_t dpath[MAX_PATH_SIZE];   // this target's default (MeshCore) path
   const char* dsrc;                              // "stored", "pre-pces", "discovered"
-  bool     need_disc;                            // default path unknown: discover after PCES answers
+  bool     need_disc;
+  int      disc_try;                             // discovery attempts for this target                            // default path unknown: discover after PCES answers
   uint8_t  tpub[PUB_KEY_SIZE];
   uint32_t until;
   uint32_t traces;
@@ -1670,7 +1673,7 @@ void pcesAbAnswer(bool ok) {
               s_pces->ans.status == PP::ST_OK ? "answer does not start at the first hop" : PP::statusText(s_pces->ans.status));
     return;
   }
-  if (s_ab.need_disc) { s_ab.phase = AB_DISC_START; return; }   // PCES has a path: now the default
+  if (s_ab.need_disc) { s_ab.phase = AB_DISC_START; s_ab.disc_try = 0; s_ab.until = millis(); return; }   // PCES has a path: now the default
   pcesAbStartBench(t);
 }
 // Both paths known: compare, then run the target's rounds.
@@ -1729,8 +1732,8 @@ void pcesAbTick(uint32_t now) {
       pcesAbLog("# rule: named six first (Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill Repeater, "
                 "PNMC-Pawt.N.-MC-R, NH-NASH-Greeley), then other repeaters heard in the last 48 h, most recent first; up to %d targets. "
                 "Default path: the stored route; the route an earlier PCES install replaced; else one path discovery "
-                "(a flood, at most %d), sent only after PCES answered PATH BOTH WAYS. Qualifies: PATH BOTH WAYS answered "
-                "and different from the default path.", kAbMaxTargets, kAbMaxFloods);
+                "(a flood; up to %d tries per target, %d floods in all), sent only after PCES answered PATH BOTH WAYS. Qualifies: PATH BOTH WAYS answered "
+                "and different from the default path.", kAbMaxTargets, kAbDiscTries, kAbMaxFloods);
       pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; caps: %d PCES asks, %d discoveries, %lu traces",
                 kAbMaxAsks, kAbMaxFloods, (unsigned long)kAbMaxTraces);
       s_ab.phase = AB_WAIT_SERVER;
@@ -1756,6 +1759,10 @@ void pcesAbTick(uint32_t now) {
       return;
     case AB_DISC_START: {   // one discovery for the default path (PCES already answered)
       if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
+      if ((int32_t)(now - s_ab.until) < 0) return;   // the pause before a retry
+      if (s_ab.floods >= kAbMaxFloods) {
+        pcesAbLog("skip %s: discovery budget (%d) used", s_ab.tname, kAbMaxFloods); s_ab.phase = AB_NEXT; return;
+      }
       if (the_mesh.hasUIRequestPending()) return;   // the request slot: next tick
       ContactInfo* tp = the_mesh.lookupContactByPubKey(s_ab.tpub, PUB_KEY_SIZE);
       if (!tp) { pcesAbLog("skip %s: target gone", s_ab.tname); s_ab.phase = AB_NEXT; return; }
@@ -1764,10 +1771,11 @@ void pcesAbTick(uint32_t now) {
         pcesAbLog("skip %s: path discovery not sent (radio busy)", s_ab.tname); s_ab.phase = AB_NEXT; return;
       }
       s_ab.floods++;
+      s_ab.disc_try++;
       s_ab.phase = AB_DISCOVER;
       s_ab.until = now + kAbDiscWaitMs;
-      snprintf(s_ab.msg, sizeof s_ab.msg, TR("PCES has a path; finding %s's default path (discovery %d of %d)..."),
-               s_ab.tname, s_ab.floods, kAbMaxFloods);
+      snprintf(s_ab.msg, sizeof s_ab.msg, TR("PCES has a path; finding %s's default path (try %d of %d; discovery %d of %d)..."),
+               s_ab.tname, s_ab.disc_try, kAbDiscTries, s_ab.floods, kAbMaxFloods);
       s_pces->dirty = true;
       return;
     }
@@ -1777,14 +1785,20 @@ void pcesAbTick(uint32_t now) {
       if (the_mesh.uiTakeDiscoveredPath(&len, path)) {
         s_ab.dlen = len; memcpy(s_ab.dpath, path, MAX_PATH_SIZE);
         char dr[64]; pcesFmtRoute(path, len & 63, (len >> 6) + 1, dr, sizeof dr);
-        pcesAbLog("%s: discovery found default path %s", s_ab.tname, (len & 63) ? dr : "direct");
+        pcesAbLog("%s: discovery found default path %s (try %d)", s_ab.tname, (len & 63) ? dr : "direct", s_ab.disc_try);
         ContactInfo* tp = the_mesh.lookupContactByPubKey(s_ab.tpub, PUB_KEY_SIZE);
         if (tp) pcesAbStartBench(tp);
         else { pcesAbLog("skip %s: target gone", s_ab.tname); s_ab.phase = AB_NEXT; }
       } else if ((int32_t)(now - s_ab.until) >= 0) {
         the_mesh.uiCancelPathDiscovery();
-        pcesAbLog("skip %s: path discovery got no reply in %lu s", s_ab.tname, (unsigned long)(kAbDiscWaitMs / 1000));
-        s_ab.phase = AB_NEXT;
+        if (s_ab.disc_try < kAbDiscTries && s_ab.floods < kAbMaxFloods) {
+          pcesAbLog("%s: discovery try %d got no reply in %lu s, trying again", s_ab.tname, s_ab.disc_try,
+                    (unsigned long)(kAbDiscWaitMs / 1000));
+          s_ab.phase = AB_DISC_START; s_ab.until = now + kAbDiscRetryMs;
+        } else {
+          pcesAbLog("skip %s: path discovery got no reply in %d tries", s_ab.tname, s_ab.disc_try);
+          s_ab.phase = AB_NEXT;
+        }
       }
       return;
     }

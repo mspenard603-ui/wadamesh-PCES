@@ -257,11 +257,11 @@ What it does:
    Each target's **default path** (MeshCore's own) comes, in order, from:
    - its stored route;
    - the route that an earlier PCES install (Find Best Route) replaced;
-   - otherwise one path discovery. This is a flood, capped at 10 per run, and the
+   - otherwise a path discovery. This is a flood, tried up to 10 times per target
+     (10 s apart, each waiting 45 s), with at most 100 floods per run. The
      contact's stored route is left as it was. PCES is asked first, at 1-byte hashes
      (the width a discovery comes back at). The discovery is sent only if PCES
-     answers PATH BOTH WAYS, so no flood is spent on a target PCES can't route. Each
-     discovery waits 45 s for a reply.
+     answers PATH BOTH WAYS, so no flood is spent on a target PCES can't route.
 
    The source goes into the CSV as `default_src` (`stored`, `pre-pces` or
    `discovered`). A target counts
@@ -286,7 +286,7 @@ What it does:
    - at most 20 PCES asks. They go direct to the station next to the T-Deck, and a
      lost packet is retried up to 3 times within the same ask;
    - at most 600 traces in all;
-   - at most 10 path discoveries (floods); nothing else floods.
+   - at most 100 path discovery floods, retries included; nothing else floods.
 6. **On screen:** a card at the top of the PCES page shows:
    - the current target;
    - the round, n of 50;
