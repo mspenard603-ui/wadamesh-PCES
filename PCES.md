@@ -258,10 +258,13 @@ What it does:
    - its stored route;
    - the route that an earlier PCES install (Find Best Route) replaced;
    - otherwise one path discovery. This is a flood, capped at 10 per run, and the
-     contact's stored route is left as it was.
+     contact's stored route is left as it was. PCES is asked first, at 1-byte hashes
+     (the width a discovery comes back at). The discovery is sent only if PCES
+     answers PATH BOTH WAYS, so no flood is spent on a target PCES can't route. Each
+     discovery waits 45 s for a reply.
 
    The source goes into the CSV as `default_src` (`stored`, `pre-pces` or
-   `discovered`). PCES is asked only once the default path is known. A target counts
+   `discovered`). A target counts
    only if PCES answers PATH BOTH WAYS (op 3) for it and that path differs from the
    default path. PCES stations' own identities are skipped. Each skip is logged with
    its reason. The first hop asked from is NH-MANCH when it is a contact; otherwise
@@ -280,7 +283,8 @@ What it does:
    - **One run log** (`autobench-<epoch>.log`): the rule, the order, each target and
      skip, per-target tallies, and the totals.
 5. **Limits:**
-   - at most 10 PCES asks. A lost packet is retried up to 3 times within the same ask;
+   - at most 20 PCES asks. They go direct to the station next to the T-Deck, and a
+     lost packet is retried up to 3 times within the same ask;
    - at most 600 traces in all;
    - at most 10 path discoveries (floods); nothing else floods.
 6. **On screen:** a card at the top of the PCES page shows:
