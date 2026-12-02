@@ -248,7 +248,10 @@ What it does:
    - first the named six: Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill
      Repeater, PNMC-Pawt.N.-MC-R and NH-NASH-Greeley, wherever they are repeater
      contacts;
-   - then the other repeater contacts, in public-key order;
+   - then the other repeater contacts heard in the last 48 h, most recently heard
+     first. This uses `lastmod`, the time this T-Deck last heard the contact's advert.
+     The first run, in public-key order, spent 7 of its 10 discoveries on repeaters
+     that never answered. With no valid clock there is no age filter;
    - at most 10 targets.
 
    Each target's **default path** (MeshCore's own) comes, in order, from:

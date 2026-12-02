@@ -1473,6 +1473,7 @@ static constexpr int      kAbMaxAsks     = 10;
 static constexpr uint32_t kAbMaxTraces   = 600;
 static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
 static constexpr int      kAbMaxFloods   = 10;      // path discoveries (one flood each)
+static constexpr uint32_t kAbMaxAgeS     = 48u * 3600u;   // other targets: advert heard this recently
 enum AbPhase : uint8_t { AB_OFF = 0, AB_CHECK, AB_WAIT_SERVER, AB_NEXT, AB_DISCOVER, AB_SETTLE, AB_ASKING, AB_RUNNING, AB_DONE };
 struct PcesAb {
   uint8_t  phase;
@@ -1532,21 +1533,36 @@ void pcesAbOrder() {
       }
     }
   const int named = s_ab.n_cand;
-  for (int pass = 0; pass < 64 && s_ab.n_cand < 64; ++pass) {   // the next smallest key each pass
+  // The others: the most recently heard first (an advert that reached us recently means a
+  // discovery is likely to be answered), only those heard in the last 48 h. Ties: by key.
+  const uint32_t now_s = the_mesh.getRTCClock() ? the_mesh.getRTCClock()->getCurrentTime() : 0;
+  const bool clock_ok = now_s > 1700000000u;   // no valid clock: no age filter
+  int stale = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    ContactInfo c;
+    if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER) continue;
+    bool taken = false;
+    for (int k = 0; k < named; ++k) if (s_ab.cand[k] == i) taken = true;
+    if (!taken && clock_ok && (c.lastmod > now_s || now_s - c.lastmod > kAbMaxAgeS)) stale++;
+  }
+  for (int pass = 0; pass < 64 && s_ab.n_cand < 64; ++pass) {   // the next most recent each pass
     int best = -1; ContactInfo bc;
     for (uint32_t i = 0; i < n; ++i) {
       ContactInfo c;
       if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER) continue;
+      if (clock_ok && (c.lastmod > now_s || now_s - c.lastmod > kAbMaxAgeS)) continue;
       bool taken = false;
       for (int k = 0; k < s_ab.n_cand; ++k) if (s_ab.cand[k] == i) taken = true;
       if (taken) continue;
-      if (best >= 0 && memcmp(c.id.pub_key, bc.id.pub_key, PUB_KEY_SIZE) >= 0) continue;
+      if (best >= 0 && (c.lastmod < bc.lastmod ||
+                        (c.lastmod == bc.lastmod && memcmp(c.id.pub_key, bc.id.pub_key, PUB_KEY_SIZE) >= 0))) continue;
       best = (int)i; bc = c;
     }
     if (best < 0) break;
     s_ab.cand[s_ab.n_cand++] = (uint16_t)best;
   }
-  pcesAbLog("# order: %d named (of 6) first, then %d other repeaters by key", named, s_ab.n_cand - named);
+  pcesAbLog("# order: %d named (of 6) first, then %d other repeaters heard in the last 48 h, most recent first "
+            "(%d not heard in 48 h left out%s)", named, s_ab.n_cand - named, stale, clock_ok ? "" : "; no clock, no age filter");
 }
 // The first hop for the ask: NH-MANCH (the T-Deck sits next to it) when it is a contact,
 // else the Find Best Route candidates' first. Width = the target's stored route's.
@@ -1706,7 +1722,7 @@ void pcesAbTick(uint32_t now) {
       pcesCsvWrite(s_ab.log, "", true);
       pcesAbLog("# PCES autobench, build %s, epoch %lu", kAbBuild, (unsigned long)now_s);
       pcesAbLog("# rule: named six first (Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill Repeater, "
-                "PNMC-Pawt.N.-MC-R, NH-NASH-Greeley), then other repeater contacts by key; up to %d targets. "
+                "PNMC-Pawt.N.-MC-R, NH-NASH-Greeley), then other repeaters heard in the last 48 h, most recent first; up to %d targets. "
                 "Default path: the stored route; the route an earlier PCES install replaced; else one path discovery "
                 "(a flood, at most %d). Qualifies: PATH BOTH WAYS answered and different from the default path.", kAbMaxTargets, kAbMaxFloods);
       pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; caps: %d PCES asks, %lu traces",
