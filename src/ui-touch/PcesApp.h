@@ -1729,7 +1729,7 @@ void pcesAbTick(uint32_t now) {
       pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; caps: %d PCES asks, %d discoveries, %lu traces",
                 kAbMaxAsks, kAbMaxFloods, (unsigned long)kAbMaxTraces);
       s_ab.phase = AB_WAIT_SERVER;
-      snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Waiting to hear the PCES server's advert (up to 10 min)..."));
+      snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Looking for the PCES server (a saved one is used at once; else waiting up to 10 min for its advert)..."));
       openPcesTool();
       return;
     }
@@ -1737,8 +1737,16 @@ void pcesAbTick(uint32_t now) {
       if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
       pcesFindServer();
       ContactInfo* srv = pcesServer();
-      if (srv && the_mesh.uiPcesHeardMs(srv->id.pub_key)) {
-        pcesAbLog("# server %s heard after %lu s", srv->name, (unsigned long)((now - s_ab.t0) / 1000));
+      // A server already known -- saved, or marked PCES by an advert from before the
+      // reboot (both persist) -- is used at once: a power cycle need not wait for its
+      // next advert. Its requests retry on no answer as always. Only with no known server
+      // does the run wait for a live advert.
+      if (srv) {
+        const bool heard = the_mesh.uiPcesHeardMs(srv->id.pub_key) != 0;
+        pcesAbLog("# server %s: %s after %lu s", srv->name,
+                  heard ? "advert heard" : s_pces->server_saved ? "saved server, used without waiting for an advert"
+                                                                : "known from an earlier advert, used without waiting",
+                  (unsigned long)((now - s_ab.t0) / 1000));
         pcesAbOrder();
         s_ab.phase = AB_NEXT;
         return;

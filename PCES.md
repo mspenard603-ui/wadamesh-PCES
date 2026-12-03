@@ -241,10 +241,11 @@ own env sets the flag:
 
 What it does:
 
-1. **Waits for the server.** At boot it opens the PCES page and waits until the PCES
-   server's advert (marker 0xC5xx with the PCES bit) has been heard live, for up to
-   10 min. If it isn't heard, the card says so and nothing is sent. The next boot then
-   tries again.
+1. **Finds the server.** At boot it opens the PCES page. A PCES server already known
+   is used at once: one you saved, or one marked by an advert heard before the reboot.
+   Both survive a power cycle. Only if no server is known does it wait for a live
+   PCES advert (marker 0xC5xx with the PCES bit), for up to 10 min. If none is heard,
+   the card says so and nothing is sent; the next boot tries again.
 2. **Targets: a fixed list of 10, in order.** The list came from the Commsol session on
    2026-12-03: two-way best paths from 5F21. Each target is found by its 2-byte key
    prefix, among repeater contacts:
