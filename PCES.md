@@ -308,10 +308,13 @@ What it does:
    Any key, or the card's Stop button, ends the run after the current trace. If the
    screen is dark, the first touch only wakes it; a key works either way. At the end
    the card shows "done" with the totals, and nothing more is sent.
-7. **Runs once per build.** A run that sent anything (a request or a discovery) writes `/pces/autobench.done`
-   holding the build id. Later boots of the same build don't run again; a newly
-   flashed build runs once. To run again, create `/pces/autobench.go` (any content). It is
-   removed when the run starts.
+7. **Runs once per build, plus Run again.** A run that sent anything (a request or a
+   discovery) writes `/pces/autobench.done` holding the build id. Later boots of the
+   same build don't start a run on their own; they open the PCES page instead. When a
+   run has finished, the card has **Run again** at the top. It starts a fresh run
+   with a new log. It keeps the found PCES server, and the advert already heard
+   counts, so the server wait passes at once. `/pces/autobench.go` still forces a run
+   at boot. A newly flashed build runs once.
 
 While the autobench runs, the normal automatic traffic is off in this build: the
 automatic asks on a server advert, the move re-ask and the return-path seed. The

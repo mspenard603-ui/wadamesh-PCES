@@ -1505,6 +1505,7 @@ struct PcesAb {
   char     tname[40];
 };
 PcesAb s_ab;
+bool s_ab_force = false;   // "Run again": start without the done-flag check
 
 void pcesAbLog(const char* fmt, ...) {
   char line[768];
@@ -1705,8 +1706,13 @@ void pcesAbTick(uint32_t now) {
       const int dn = pcesFileRead("/pces/autobench.done", done, sizeof done - 1);
       if (dn > 0) done[dn] = 0;
       const bool ran = dn > 0 && strcmp(done, kAbBuild) == 0;   // a new build runs once more
-      if (ran && !go) { s_ab.phase = AB_DONE; snprintf(s_ab.msg, sizeof s_ab.msg, "%s",
-          TR("Autobench already ran (/pces/autobench.done). Create /pces/autobench.go to run again.")); return; }
+      if (ran && !go && !s_ab_force) {
+        s_ab.phase = AB_DONE;
+        snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Autobench already ran on this build. Tap Run again to start a new run."));
+        openPcesTool();   // so Run again is in front of the user
+        return;
+      }
+      s_ab_force = false;
       if (go) pcesFileRemove("/pces/autobench.go");
       s_ab.t0 = now;
       s_ab.deadline = now + kAbWaitMs;
@@ -1805,9 +1811,19 @@ void pcesAbTick(uint32_t now) {
   }
 }
 // The status card at the top of the PCES page.
+// "Run again" (a finished run): a fresh run from the start, server wait included. Nothing
+// is in flight once a run is done, so the state is simply reset.
+void pcesAbRestartCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_pces) return;
+  if (s_ab.phase != AB_DONE || s_pces->run != PRUN_NONE || s_pces->cmp_active) return;
+  s_ab = PcesAb();          // phase AB_OFF: the next tick starts a new run, new log
+  s_ab_force = true;
+  s_pces->dirty = true;
+}
 void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
   if (s_ab.phase == AB_OFF) return;
   lv_obj_t* c = setCardIn(page, TR("Autobench (one-off build)"));
+  if (s_ab.phase == AB_DONE) setButton(c, UI_ICON_REFRESH_CW, "Run again", pcesAbRestartCb, nullptr, SET_PRIMARY);
   pcesText(c, s_ab.msg, &g_font_12, s_ab.phase == AB_DONE ? COLOR_STATUS_OK : COLOR_STATUS_INFO);
   if (s_ab.phase == AB_RUNNING || s_ab.phase == AB_ASKING || s_ab.phase == AB_DISC_START || s_ab.phase == AB_DISCOVER) {
     snprintf(buf, cap, TR("Target %d: %s"), s_ab.targets + (s_ab.phase == AB_RUNNING ? 0 : 1), s_ab.tname);
