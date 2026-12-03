@@ -1446,9 +1446,10 @@ bool pcesOnTraceResult(uint32_t tag, int8_t their_snr, int8_t our_snr, uint8_t e
 
 #if PCES_AUTOBENCH
 // ---- PCES autobench: a one-off unattended route benchmark at boot (PCES_AUTOBENCH builds) --
-// Mike's request via the Commsol session (2026-12-01): from where the T-Deck sits (next to
-// NH-MANCH), confirm "PCES route vs stored route" on targets chosen by a fixed rule, with
-// ABBA ordering. Never built into the normal firmware.
+// Mike's request via the Commsol session (2026-12-01; target list 2026-12-03): confirm
+// "PCES route vs MeshCore's default path" on a fixed list of targets, first hop 5F21, with
+// ABBA ordering. Never built into the normal firmware. (Steps below as first written; the
+// current rule is in PCES.md "Autobench" and at the top of each run log.)
 //  1. Waits until the PCES server's advert (marker 0xC5xx, PCES bit) is heard live; gives
 //     up after 10 min.
 //  2. Targets, by a fixed rule logged at the top of the run log: Mike's six earlier
@@ -1467,8 +1468,15 @@ bool pcesOnTraceResult(uint32_t tag, int8_t their_snr, int8_t our_snr, uint8_t e
 #define PCES_BUILD_ID "unknown"
 #endif
 static const char* const kAbBuild = PCES_BUILD_ID " " __DATE__ " " __TIME__;
-static const char* const kAbNamed[] = { "Signals.2.NoWeare", "HUD-Alpine-RPT", "Periwig South",
-                                        "Burns Hill Repeater", "PNMC-Pawt.N.-MC-R", "NH-NASH-Greeley" };
+// The target list (Commsol session, 2026-12-03: two-way best paths from 5F21, in this
+// order). Matched by the 2-byte key prefix; the name settles a prefix clash and is logged.
+struct AbTarget { uint16_t key; const char* name; };
+static const AbTarget kAbTargets[] = {
+  { 0x9307, "HUD-Alpine-RPT" },      { 0xE4A6, "NH - Page Road" },  { 0x09EB, "LDRY-North Tree" },
+  { 0x3347, "PEP-NVARC" },           { 0xF7C3, "NH-MANCH" },        { 0x5348, "Signals.2.NoWeare" },
+  { 0x486C, "Burns Hill Repeater" }, { 0x52DF, "GOFF" },            { 0x57EB, "Lowell Beta" },
+  { 0x7623, "Parmesan" } };
+static constexpr uint16_t kAbFirstHop = 0x5F21;   // NH-NASH-Greeley: the T-Deck's first hop
 static constexpr int      kAbMaxTargets  = 10;
 static constexpr int      kAbMaxAsks     = 20;      // direct to the station next door: cheap
 static constexpr uint32_t kAbMaxTraces   = 600;
@@ -1476,7 +1484,6 @@ static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
 static constexpr int      kAbMaxFloods   = 100;      // path discoveries (one flood each, retries included)
 static constexpr int      kAbDiscTries   = 10;      // discovery attempts per target
 static constexpr uint32_t kAbDiscRetryMs = 10000;   // pause before a retry
-static constexpr uint32_t kAbMaxAgeS     = 48u * 3600u;
 static constexpr uint32_t kAbDiscWaitMs  = 45000;   // a discovery's reply (a login across the mesh)   // other targets: advert heard this recently
 enum AbPhase : uint8_t { AB_OFF = 0, AB_CHECK, AB_WAIT_SERVER, AB_NEXT, AB_DISC_START, AB_DISCOVER, AB_ASKING, AB_RUNNING, AB_DONE };
 struct PcesAb {
@@ -1500,7 +1507,7 @@ struct PcesAb {
 PcesAb s_ab;
 
 void pcesAbLog(const char* fmt, ...) {
-  char line[400];
+  char line[768];
   va_list ap; va_start(ap, fmt);
   vsnprintf(line, sizeof line - 1, fmt, ap);
   va_end(ap);
@@ -1526,57 +1533,35 @@ void pcesAbFinish(const char* why) {
   if (s_ab.asks > 0 || s_ab.floods > 0) pcesCsvWrite("/pces/autobench.done", kAbBuild, true);
   if (s_pces) s_pces->dirty = true;
 }
-// The fixed target order: the named six (where present, repeaters), then the other
-// repeater contacts by public key.
+// The fixed target list, in order: each found by its key prefix (a repeater contact).
 void pcesAbOrder() {
   s_ab.n_cand = 0;
   const uint32_t n = the_mesh.getNumContacts();
-  for (const char* want : kAbNamed)
-    for (uint32_t i = 0; i < n && s_ab.n_cand < 64; ++i) {
-      ContactInfo c;
-      if (the_mesh.getContactByIdx(i, c) && c.type == ADV_TYPE_REPEATER && strcasecmp(c.name, want) == 0) {
-        s_ab.cand[s_ab.n_cand++] = (uint16_t)i; break;
-      }
-    }
-  const int named = s_ab.n_cand;
-  // The others: the most recently heard first (an advert that reached us recently means a
-  // discovery is likely to be answered), only those heard in the last 48 h. Ties: by key.
-  const uint32_t now_s = the_mesh.getRTCClock() ? the_mesh.getRTCClock()->getCurrentTime() : 0;
-  const bool clock_ok = now_s > 1700000000u;   // no valid clock: no age filter
-  int stale = 0;
-  for (uint32_t i = 0; i < n; ++i) {
-    ContactInfo c;
-    if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER) continue;
-    bool taken = false;
-    for (int k = 0; k < named; ++k) if (s_ab.cand[k] == i) taken = true;
-    if (!taken && clock_ok && (c.lastmod > now_s || now_s - c.lastmod > kAbMaxAgeS)) stale++;
-  }
-  for (int pass = 0; pass < 64 && s_ab.n_cand < 64; ++pass) {   // the next most recent each pass
-    int best = -1; ContactInfo bc;
+  for (const AbTarget& want : kAbTargets) {
+    int found = -1, matches = 0;
     for (uint32_t i = 0; i < n; ++i) {
       ContactInfo c;
       if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER) continue;
-      if (clock_ok && (c.lastmod > now_s || now_s - c.lastmod > kAbMaxAgeS)) continue;
-      bool taken = false;
-      for (int k = 0; k < s_ab.n_cand; ++k) if (s_ab.cand[k] == i) taken = true;
-      if (taken) continue;
-      if (best >= 0 && (c.lastmod < bc.lastmod ||
-                        (c.lastmod == bc.lastmod && memcmp(c.id.pub_key, bc.id.pub_key, PUB_KEY_SIZE) >= 0))) continue;
-      best = (int)i; bc = c;
+      if (((uint16_t)c.id.pub_key[0] << 8 | c.id.pub_key[1]) != want.key) continue;
+      matches++;
+      // A prefix clash: the one whose name starts with the listed name wins.
+      if (found < 0 || strncasecmp(c.name, want.name, strlen(want.name)) == 0) found = (int)i;
     }
-    if (best < 0) break;
-    s_ab.cand[s_ab.n_cand++] = (uint16_t)best;
+    if (found < 0) { pcesAbLog("missing %04X %s: not a repeater contact", (unsigned)want.key, want.name); continue; }
+    ContactInfo c; the_mesh.getContactByIdx((uint32_t)found, c);
+    if (matches > 1) pcesAbLog("# %04X: %d repeater contacts share the prefix; using %s", (unsigned)want.key, matches, c.name);
+    s_ab.cand[s_ab.n_cand++] = (uint16_t)found;
   }
-  pcesAbLog("# order: %d named (of 6) first, then %d other repeaters heard in the last 48 h, most recent first "
-            "(%d not heard in 48 h left out%s)", named, s_ab.n_cand - named, stale, clock_ok ? "" : "; no clock, no age filter");
+  pcesAbLog("# order: the %d listed targets found (of %d), in list order", s_ab.n_cand, (int)(sizeof kAbTargets / sizeof kAbTargets[0]));
 }
-// The first hop for the ask: NH-MANCH (the T-Deck sits next to it) when it is a contact,
-// else the Find Best Route candidates' first. Width = the target's stored route's.
+// The first hop for the ask: 5F21 (NH-NASH-Greeley, where Commsol's paths start) when it
+// is a contact, else the Find Best Route candidates' first. Width = the ask's.
 bool pcesAbFirstHop(const ContactInfo& t) {
   const uint32_t n = the_mesh.getNumContacts();
   for (uint32_t i = 0; i < n; ++i) {
     ContactInfo c;
-    if (the_mesh.getContactByIdx(i, c) && c.type == ADV_TYPE_REPEATER && strcasecmp(c.name, "NH-MANCH") == 0) {
+    if (the_mesh.getContactByIdx(i, c) && c.type == ADV_TYPE_REPEATER &&
+        ((uint16_t)c.id.pub_key[0] << 8 | c.id.pub_key[1]) == kAbFirstHop) {
       s_pces->n_hops = 1;
       memcpy(s_pces->hops[0].hop, c.id.pub_key, s_pces->width);
       snprintf(s_pces->hops[0].name, sizeof s_pces->hops[0].name, "%s", c.name);
@@ -1729,8 +1714,9 @@ void pcesAbTick(uint32_t now) {
       snprintf(s_ab.log, sizeof s_ab.log, "/pces/autobench-%lu.log", (unsigned long)(now_s ? now_s : now / 1000));
       pcesCsvWrite(s_ab.log, "", true);
       pcesAbLog("# PCES autobench, build %s, epoch %lu", kAbBuild, (unsigned long)now_s);
-      pcesAbLog("# rule: named six first (Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill Repeater, "
-                "PNMC-Pawt.N.-MC-R, NH-NASH-Greeley), then other repeaters heard in the last 48 h, most recent first; up to %d targets. "
+      pcesAbLog("# rule: Commsol's list of 10 (2026-12-03), in order, by key: 9307 HUD-Alpine-RPT, E4A6 NH - Page Road, "
+                "09EB LDRY-North Tree, 3347 PEP-NVARC, F7C3 NH-MANCH, 5348 Signals.2.NoWeare, 486C Burns Hill Repeater, "
+                "52DF GOFF, 57EB Lowell Beta, 7623 Parmesan; first hop 5F21; up to %d targets. "
                 "Default path: the stored route; the route an earlier PCES install replaced; else one path discovery "
                 "(a flood; up to %d tries per target, %d floods in all), sent only after PCES answered PATH BOTH WAYS. Qualifies: PATH BOTH WAYS answered "
                 "and different from the default path.", kAbMaxTargets, kAbDiscTries, kAbMaxFloods);

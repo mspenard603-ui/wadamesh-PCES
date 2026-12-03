@@ -163,14 +163,17 @@ public:
       }
     }
     // WADA_DEMO_PCES_AB=1 (with WADA_DEMO_PCES=1): repeaters for the PCES_AUTOBENCH build's
-    // dry run -- NH-MANCH direct (the first hop), HUD-Alpine-RPT with no stored route (its
-    // default path comes from one discovery), Burns Hill and Zulu with stored routes.
+    // dry run, with the key prefixes of Commsol's target list (PcesApp.h kAbTargets):
+    // NH-NASH-Greeley 5F21 direct (the first hop), HUD-Alpine-RPT with no stored route (one
+    // discovery), NH-MANCH and Burns Hill with stored routes; the other six are missing.
     if (const char* ab = getenv("WADA_DEMO_PCES_AB"); ab && ab[0] == '1') {
-      struct { const char* name; int hops; } const kAb[] = {
-        { "NH-MANCH", 0 }, { "Burns Hill Repeater", 2 }, { "HUD-Alpine-RPT", -1 }, { "Zulu Repeater", 1 } };
+      struct { const char* name; uint16_t key; int hops; } const kAb[] = {
+        { "NH-NASH-Greeley", 0x5F21, 0 }, { "HUD-Alpine-RPT", 0x9307, -1 },
+        { "NH-MANCH", 0xF7C3, 2 }, { "Burns Hill Repeater", 0x486C, 1 } };
       for (const auto& e : kAb) {
         ContactInfo c{};
         demoKey(e.name, c.id.pub_key);
+        c.id.pub_key[0] = (uint8_t)(e.key >> 8); c.id.pub_key[1] = (uint8_t)e.key;
         StrHelper::strncpy(c.name, e.name, sizeof(c.name));
         c.type = ADV_TYPE_REPEATER;
         c.last_advert_timestamp = c.lastmod = now - 600;

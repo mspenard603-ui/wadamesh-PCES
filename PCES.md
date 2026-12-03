@@ -232,7 +232,8 @@ servers are fixed stations, so only this device's movement counts. It needs a GP
 ## Autobench (one-off build, PCES_AUTOBENCH)
 
 A separate firmware that runs the route benchmark unattended at boot. It confirms
-"PCES route vs stored route" from where the T-Deck sits, next to NH-MANCH. It is
+"PCES route vs MeshCore's default path" from where the T-Deck sits, with 5F21 as first
+hop. It is
 never part of the normal build: the code is behind `#if PCES_AUTOBENCH`, and only its
 own env sets the flag:
 
@@ -244,15 +245,28 @@ What it does:
    server's advert (marker 0xC5xx with the PCES bit) has been heard live, for up to
    10 min. If it isn't heard, the card says so and nothing is sent. The next boot then
    tries again.
-2. **Picks targets by a fixed rule.** The rule is written at the top of the run log:
-   - first the named six: Signals.2.NoWeare, HUD-Alpine-RPT, Periwig South, Burns Hill
-     Repeater, PNMC-Pawt.N.-MC-R and NH-NASH-Greeley, wherever they are repeater
-     contacts;
-   - then the other repeater contacts heard in the last 48 h, most recently heard
-     first. This uses `lastmod`, the time this T-Deck last heard the contact's advert.
-     The first run, in public-key order, spent 7 of its 10 discoveries on repeaters
-     that never answered. With no valid clock there is no age filter;
-   - at most 10 targets.
+2. **Targets: a fixed list of 10, in order.** The list came from the Commsol session on
+   2026-12-03: two-way best paths from 5F21. Each target is found by its 2-byte key
+   prefix, among repeater contacts:
+
+   | # | Key | Target |
+   |---|---|---|
+   | 1 | 9307 | HUD-Alpine-RPT |
+   | 2 | E4A6 | NH - Page Road |
+   | 3 | 09EB | LDRY-North Tree |
+   | 4 | 3347 | PEP-NVARC |
+   | 5 | F7C3 | NH-MANCH |
+   | 6 | 5348 | Signals.2.NoWeare |
+   | 7 | 486C | Burns Hill Repeater |
+   | 8 | 52DF | GOFF |
+   | 9 | 57EB | Lowell Beta |
+   | 10 | 7623 | Parmesan |
+
+   - A target that isn't a contact is logged as missing.
+   - If two contacts share a prefix, the one whose name starts with the listed name is
+     used, and the clash is logged.
+   - PCES is asked from first hop 5F21 (NH-NASH-Greeley) when it is a contact;
+     otherwise from Find Best Route's first candidate.
 
    Each target's **default path** (MeshCore's own) comes, in order, from:
    - its stored route;
@@ -267,8 +281,7 @@ What it does:
    `discovered`). A target counts
    only if PCES answers PATH BOTH WAYS (op 3) for it and that path differs from the
    default path. PCES stations' own identities are skipped. Each skip is logged with
-   its reason. The first hop asked from is NH-MANCH when it is a contact; otherwise
-   it is Find Best Route's first candidate.
+   its reason.
 3. **Per target:**
    - one PATH BOTH WAYS ask, right before the target's rounds. The answer is used as
      given, even with the stale-leg flag set; the flag is recorded;
