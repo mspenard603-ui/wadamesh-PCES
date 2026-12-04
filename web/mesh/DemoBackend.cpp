@@ -164,12 +164,12 @@ public:
     }
     // WADA_DEMO_PCES_AB=1 (with WADA_DEMO_PCES=1): repeaters for the PCES_AUTOBENCH build's
     // dry run, with the key prefixes of Commsol's target list (PcesApp.h kAbTargets):
-    // NH-NASH-Greeley 5F21 direct (the first hop), HUD-Alpine-RPT with no stored route (one
-    // discovery), NH-MANCH and Burns Hill with stored routes; the other six are missing.
+    // NH-NASH-Greeley 5F21 direct (the first hop), NH-MANCH with a stored route, Burns Hill
+    // with none (one discovery); HUD-Alpine-RPT is no longer a target; the rest are missing.
     if (const char* ab = getenv("WADA_DEMO_PCES_AB"); ab && ab[0] == '1') {
       struct { const char* name; uint16_t key; int hops; } const kAb[] = {
         { "NH-NASH-Greeley", 0x5F21, 0 }, { "HUD-Alpine-RPT", 0x9307, -1 },
-        { "NH-MANCH", 0xF7C3, 2 }, { "Burns Hill Repeater", 0x486C, 1 } };
+        { "NH-MANCH", 0xF7C3, 2 }, { "Burns Hill Repeater", 0x486C, -1 } };
       for (const auto& e : kAb) {
         ContactInfo c{};
         demoKey(e.name, c.id.pub_key);

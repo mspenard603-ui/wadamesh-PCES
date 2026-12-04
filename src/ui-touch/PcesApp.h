@@ -1480,13 +1480,14 @@ static const char* const kAbBuild = PCES_BUILD_ID " " __DATE__ " " __TIME__;
 // The target list (Commsol session, 2026-12-03: two-way best paths from 5F21, in this
 // order). Matched by the 2-byte key prefix; the name settles a prefix clash and is logged.
 struct AbTarget { uint16_t key; const char* name; };
+// HUD-Alpine-RPT (9307), first on Commsol's list, was removed at Mike's request (2026-12-04).
 static const AbTarget kAbTargets[] = {
-  { 0x9307, "HUD-Alpine-RPT" },      { 0xE4A6, "NH - Page Road" },  { 0x09EB, "LDRY-North Tree" },
+  { 0xE4A6, "NH - Page Road" },      { 0x09EB, "LDRY-North Tree" },
   { 0x3347, "PEP-NVARC" },           { 0xF7C3, "NH-MANCH" },        { 0x5348, "Signals.2.NoWeare" },
   { 0x486C, "Burns Hill Repeater" }, { 0x52DF, "GOFF" },            { 0x57EB, "Lowell Beta" },
   { 0x7623, "Parmesan" } };
 static constexpr uint16_t kAbFirstHop = 0x5F21;   // NH-NASH-Greeley: the T-Deck's first hop
-static constexpr int      kAbMaxTargets  = 10;      // the list's length (one pass)
+static constexpr int      kAbMaxTargets  = (int)(sizeof kAbTargets / sizeof kAbTargets[0]);   // one pass
 static constexpr int      kAbMaxAsks     = 100;     // direct to the station next door: cheap
 static constexpr uint32_t kAbMaxTraces   = 600;
 static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
@@ -1775,9 +1776,9 @@ void pcesAbTick(uint32_t now) {
       snprintf(s_ab.log, sizeof s_ab.log, "/pces/autobench-%lu.log", (unsigned long)(now_s ? now_s : now / 1000));
       pcesCsvWrite(s_ab.log, "", true);
       pcesAbLog("# PCES autobench, build %s, epoch %lu", kAbBuild, (unsigned long)now_s);
-      pcesAbLog("# rule: Commsol's list of 10 (2026-12-03), in order, by key: 9307 HUD-Alpine-RPT, E4A6 NH - Page Road, "
+      pcesAbLog("# rule: Commsol's list (2026-12-03) less HUD-Alpine-RPT, %d targets in order, by key: E4A6 NH - Page Road, "
                 "09EB LDRY-North Tree, 3347 PEP-NVARC, F7C3 NH-MANCH, 5348 Signals.2.NoWeare, 486C Burns Hill Repeater, "
-                "52DF GOFF, 57EB Lowell Beta, 7623 Parmesan; first hop 5F21; the %d are run in order, then again from the first, until Stop or a cap. "
+                "52DF GOFF, 57EB Lowell Beta, 7623 Parmesan; first hop 5F21; run in order, then again from the first, until Stop or a cap. "
                 "Default path: the stored route; the route an earlier PCES install replaced; else one path discovery "
                 "(a flood; up to %d tries per target, %d floods in all), sent only after PCES answered PATH BOTH WAYS. Qualifies: PATH BOTH WAYS answered "
                 "and different from the default path.", kAbMaxTargets, kAbDiscTries, kAbMaxFloods);

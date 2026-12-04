@@ -246,22 +246,23 @@ What it does:
    Both survive a power cycle. Only if no server is known does it wait for a live
    PCES advert (marker 0xC5xx with the PCES bit), for up to 10 min. If none is heard,
    the card says so and nothing is sent; the next boot tries again.
-2. **Targets: a fixed list of 10, in order.** The list came from the Commsol session on
+2. **Targets: a fixed list of 9, in order.** The list came from the Commsol session on
    2026-12-03: two-way best paths from 5F21. Each target is found by its 2-byte key
    prefix, among repeater contacts:
 
    | # | Key | Target |
    |---|---|---|
-   | 1 | 9307 | HUD-Alpine-RPT |
-   | 2 | E4A6 | NH - Page Road |
-   | 3 | 09EB | LDRY-North Tree |
-   | 4 | 3347 | PEP-NVARC |
-   | 5 | F7C3 | NH-MANCH |
-   | 6 | 5348 | Signals.2.NoWeare |
-   | 7 | 486C | Burns Hill Repeater |
-   | 8 | 52DF | GOFF |
-   | 9 | 57EB | Lowell Beta |
-   | 10 | 7623 | Parmesan |
+   | 1 | E4A6 | NH - Page Road |
+   | 2 | 09EB | LDRY-North Tree |
+   | 3 | 3347 | PEP-NVARC |
+   | 4 | F7C3 | NH-MANCH |
+   | 5 | 5348 | Signals.2.NoWeare |
+   | 6 | 486C | Burns Hill Repeater |
+   | 7 | 52DF | GOFF |
+   | 8 | 57EB | Lowell Beta |
+   | 9 | 7623 | Parmesan |
+
+   HUD-Alpine-RPT (9307), first on Commsol's list, was removed at Mike's request.
 
    - A target that isn't a contact is logged as missing.
    - If two contacts share a prefix, the one whose name starts with the listed name is
