@@ -57010,9 +57010,6 @@ static unsigned long s_hw_last_space_ms = 0;
 // — the on-screen keyboard's target, which is the chat composer directly or the
 // settings mirror textarea. No field open -> the key is ignored.
 static void handleHwKey(int key) {
-#if PCES_AUTOBENCH
-  if (pcesAbKey()) return;   // any key stops a running PCES autobench (after the current trace)
-#endif
   if (key != ' ') s_hw_last_space_ms = 0;
   if (!g_lv.keyboard) return;
 #if defined(TLORA_PAGER)

@@ -306,8 +306,9 @@ What it does:
    - the round, n of 50;
    - this target's tally per route, and the run's tally.
 
-   Any key, or the card's Stop button, ends the run after the current trace. If the
-   screen is dark, the first touch only wakes it; a key works either way. At the end
+   Only the card's Stop button ends a run early, after the current trace. Keys never
+   do, so typing a DM reply or waking the screen with a key leaves the run going. If
+   the screen is dark, the first touch only wakes it. At the end
    the card shows "done" with the totals, and nothing more is sent.
 7. **Runs once per build, plus Run again.** A run that sent anything (a request or a
    discovery) writes `/pces/autobench.done` holding the build id. Later boots of the

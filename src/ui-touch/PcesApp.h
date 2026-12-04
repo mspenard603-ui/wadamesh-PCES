@@ -1517,7 +1517,9 @@ void pcesAbLog(const char* fmt, ...) {
 }
 bool pcesAbStopping() { return s_ab.stop || s_ab.traces >= kAbMaxTraces; }
 void pcesAbTraceSent() { s_ab.traces++; }
-bool pcesAbKey() {
+// The Stop button: the only way to end a run early (keys are left alone, so typing a reply
+// or waking the screen does not stop it).
+bool pcesAbStop() {
   if (s_ab.phase == AB_OFF || s_ab.phase == AB_DONE || s_ab.stop) return false;
   s_ab.stop = true;
   snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Stopping after the current trace..."));
@@ -1607,7 +1609,7 @@ void pcesAbAsk() {
 // Next candidate: find its default path (MeshCore's own: the stored route, the route an
 // earlier PCES install replaced, or one path discovery), then ask PCES.
 void pcesAbNext() {
-  if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
+  if (s_ab.stop) { pcesAbFinish("stopped with the Stop button"); return; }
   if (s_ab.targets >= kAbMaxTargets) { pcesAbFinish("10 targets done"); return; }
   if (s_ab.traces >= kAbMaxTraces) { pcesAbFinish("trace cap (600) reached"); return; }
   if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (20) used"); return; }
@@ -1653,7 +1655,7 @@ void pcesAbAnswer(bool ok) {
   s_ab.phase = AB_NEXT;
   if (!t) { pcesAbLog("skip %s: target gone", s_ab.tname); return; }
   if (ok && !s_pces->ans.both_ways) ok = false;   // only a PATH BOTH WAYS answer qualifies
-  if (s_ab.stop) { pcesAbLog("stop before %s's rounds (key)", t->name); return; }
+  if (s_ab.stop) { pcesAbLog("stop before %s's rounds (Stop button)", t->name); return; }
   if (!ok) {
     pcesAbLog("skip %s: no PATH BOTH WAYS answer (%s)", t->name,
               s_pces->ans.status == PP::ST_OK ? "answer does not start at the first hop" : PP::statusText(s_pces->ans.status));
@@ -1734,7 +1736,7 @@ void pcesAbTick(uint32_t now) {
       return;
     }
     case AB_WAIT_SERVER: {
-      if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
+      if (s_ab.stop) { pcesAbFinish("stopped with the Stop button"); return; }
       pcesFindServer();
       ContactInfo* srv = pcesServer();
       // A server already known -- saved, or marked PCES by an advert from before the
@@ -1758,7 +1760,7 @@ void pcesAbTick(uint32_t now) {
       if (s_pces->run == PRUN_NONE && !s_pces->cmp_active) pcesAbNext();
       return;
     case AB_DISC_START: {   // one discovery for the default path (PCES already answered)
-      if (s_ab.stop) { pcesAbFinish("stopped by a key"); return; }
+      if (s_ab.stop) { pcesAbFinish("stopped with the Stop button"); return; }
       if ((int32_t)(now - s_ab.until) < 0) return;   // the pause before a retry
       if (s_ab.floods >= kAbMaxFloods) {
         pcesAbLog("skip %s: discovery budget (%d) used", s_ab.tname, kAbMaxFloods); s_ab.phase = AB_NEXT; return;
@@ -1780,7 +1782,7 @@ void pcesAbTick(uint32_t now) {
       return;
     }
     case AB_DISCOVER: {
-      if (s_ab.stop) { the_mesh.uiCancelPathDiscovery(); pcesAbFinish("stopped by a key"); return; }
+      if (s_ab.stop) { the_mesh.uiCancelPathDiscovery(); pcesAbFinish("stopped with the Stop button"); return; }
       uint8_t len; uint8_t path[MAX_PATH_SIZE];
       if (the_mesh.uiTakeDiscoveredPath(&len, path)) {
         s_ab.dlen = len; memcpy(s_ab.dpath, path, MAX_PATH_SIZE);
@@ -1831,7 +1833,10 @@ void pcesAbRestartCb(lv_event_t* e) {
 void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
   if (s_ab.phase == AB_OFF) return;
   lv_obj_t* c = setCardIn(page, TR("Autobench (one-off build)"));
-  if (s_ab.phase == AB_DONE) setButton(c, UI_ICON_REFRESH_CW, "Run again", pcesAbRestartCb, nullptr, SET_PRIMARY);
+  if (s_ab.phase == AB_DONE) {   // a tap only, like Stop: keys never start or end a run
+    lv_obj_t* again = setButton(c, UI_ICON_REFRESH_CW, "Run again", pcesAbRestartCb, nullptr, SET_PRIMARY);
+    lv_obj_add_flag(again, NAV_SKIP_FLAG);
+  }
   pcesText(c, s_ab.msg, &g_font_12, s_ab.phase == AB_DONE ? COLOR_STATUS_OK : COLOR_STATUS_INFO);
   if (s_ab.phase == AB_RUNNING || s_ab.phase == AB_ASKING || s_ab.phase == AB_DISC_START || s_ab.phase == AB_DISCOVER) {
     snprintf(buf, cap, TR("Target %d: %s"), s_ab.targets + (s_ab.phase == AB_RUNNING ? 0 : 1), s_ab.tname);
@@ -1850,10 +1855,11 @@ void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
   pcesText(c, buf, &g_font_12, COLOR_SUB);
   if (s_ab.phase == AB_DONE) pcesText(c, TR("Done. Nothing more is sent."), &g_font_semi_14, COLOR_STATUS_OK);
   else if (!s_ab.stop) {
-    setButton(c, UI_ICON_X, "Stop autobench", [](lv_event_t* e) {
-      if (lv_event_get_code(e) == LV_EVENT_CLICKED) pcesAbKey();
+    lv_obj_t* stop = setButton(c, UI_ICON_X, "Stop autobench", [](lv_event_t* e) {
+      if (lv_event_get_code(e) == LV_EVENT_CLICKED) pcesAbStop();
     });
-    setNote(c, "Any key (or Stop) ends the run cleanly after the current trace; the CSVs are kept.");
+    lv_obj_add_flag(stop, NAV_SKIP_FLAG);   // a tap only: keyboard focus + Enter must not stop the run
+    setNote(c, "Stop ends the run cleanly after the current trace; the CSVs are kept. Keys do not stop it.");
   }
   if (s_ab.log[0]) { snprintf(buf, cap, TR("Log: %s"), s_ab.log); pcesText(c, buf, &g_font_12, COLOR_SUB); }
 }
