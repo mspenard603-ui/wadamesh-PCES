@@ -266,6 +266,10 @@ What it does:
    - A target that isn't a contact is logged as missing.
    - If two contacts share a prefix, the one whose name starts with the listed name is
      used, and the clash is logged.
+   - **Looping:** after the last target, the run goes back to the first and starts
+     another pass. It keeps going until Stop or a cap. If a whole pass sends nothing
+     (every target missing, or skipped without a request), the run ends rather than
+     spin.
    - PCES is asked from first hop 5F21 (NH-NASH-Greeley) when it is a contact;
      otherwise from Find Best Route's first candidate.
 
@@ -297,8 +301,9 @@ What it does:
    - **One run log** (`autobench-<epoch>.log`): the rule, the order, each target and
      skip, per-target tallies, and the totals.
 5. **Limits:**
-   - at most 20 PCES asks. They go direct to the station next to the T-Deck, and a
-     lost packet is retried up to 3 times within the same ask;
+   - at most 100 PCES asks. They go direct to the station next to the T-Deck. Each
+     request step (login, PATH) is tried up to 10 times on no answer before the
+     autobench moves on. The PCES page's own buttons keep 3 tries;
    - at most 600 traces in all;
    - at most 100 path discovery floods, retries included; nothing else floods.
 6. **On screen:** a card at the top of the PCES page shows:

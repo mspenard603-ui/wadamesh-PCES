@@ -245,6 +245,14 @@ ContactInfo* pcesTarget() {
 ContactInfo* pcesServer() {
   return s_pces->have_server ? the_mesh.lookupContactByPubKey(s_pces->server, PUB_KEY_SIZE) : nullptr;
 }
+// Tries per request step (login, INFO, PATH) before giving up: 3, or 10 for the autobench's
+// unattended run (Mike, 2026-12-04).
+uint8_t pcesStepAttempts() {
+#if PCES_AUTOBENCH
+  if (s_pces->run == PRUN_AB) return 10;
+#endif
+  return kPcesMaxAttempts;
+}
 bool pcesIsRelay(const ContactInfo& c) { return c.type == ADV_TYPE_REPEATER || c.type == ADV_TYPE_ROOM; }
 bool pcesHasPath(const ContactInfo& c) { return c.out_path_len != OUT_PATH_UNKNOWN && mesh::Packet::isValidPathLen(c.out_path_len); }
 const char* pcesName(const ContactInfo& c) { return contactShownName(c.id.pub_key, c.name); }
@@ -481,7 +489,7 @@ void pcesSendLogin() {
   s_pces->deadline = millis() + kPcesLoginWaitMs;
   if (s_pces->run != PRUN_AUTO) {
     if (s_pces->attempt == 1) pcesLog(SET_TONE_INFO, TR("Logging in to %s as a guest..."), pcesName(*srv));
-    else pcesLog(SET_TONE_INFO, TR("No login reply (packet lost?): trying again, %u of %u..."), (unsigned)s_pces->attempt, (unsigned)kPcesMaxAttempts);
+    else pcesLog(SET_TONE_INFO, TR("No login reply (packet lost?): trying again, %u of %u..."), (unsigned)s_pces->attempt, (unsigned)pcesStepAttempts());
   }
 }
 bool pcesSend(uint8_t wait_step) {
@@ -1101,14 +1109,14 @@ void pcesTimerCb(lv_timer_t*) {
         // lost packet (ours or the reply): try again, up to kPcesMaxAttempts per step.
         const bool login = s_pces->step == PST_LOGIN_WAIT;
         if (!login) the_mesh.cancelUIPingPending();   // free the slot; a late reply is ignored (tag)
-        if (s_pces->attempt < kPcesMaxAttempts) {
+        if (s_pces->attempt < pcesStepAttempts()) {
           if (login) {
             pcesSendLogin();
           } else {
             const bool info = s_pces->step == PST_INFO_WAIT;
             if (s_pces->run != PRUN_AUTO)
               pcesLog(SET_TONE_INFO, TR("No answer (packet lost?): asking again, %u of %u, after the 12 s gap..."),
-                      (unsigned)(s_pces->attempt + 1), (unsigned)kPcesMaxAttempts);
+                      (unsigned)(s_pces->attempt + 1), (unsigned)pcesStepAttempts());
             s_pces->step = info ? PST_INFO_SEND : PST_PATH_SEND;
             s_pces->send_at = pcesFloorAt();
           }
@@ -1118,9 +1126,9 @@ void pcesTimerCb(lv_timer_t*) {
         s_pces->session_valid = false;   // a station restart, or a full client list, drops guests
         if (s_pces->run != PRUN_AUTO)
           pcesLog(SET_TONE_WARN, TR("No answer from PCES after %u tries: check the station is in range and running."),
-                  (unsigned)kPcesMaxAttempts);
+                  (unsigned)pcesStepAttempts());
 #if PCES_AUTOBENCH
-        if (s_pces->run == PRUN_AB) { pcesAbLog("no answer from PCES after %u tries", (unsigned)kPcesMaxAttempts); pcesEndRun(); pcesAbAnswer(false); break; }
+        if (s_pces->run == PRUN_AB) { pcesAbLog("no answer from PCES after %u tries", (unsigned)pcesStepAttempts()); pcesEndRun(); pcesAbAnswer(false); break; }
 #endif
         pcesEndRun();
       }
@@ -1477,8 +1485,8 @@ static const AbTarget kAbTargets[] = {
   { 0x486C, "Burns Hill Repeater" }, { 0x52DF, "GOFF" },            { 0x57EB, "Lowell Beta" },
   { 0x7623, "Parmesan" } };
 static constexpr uint16_t kAbFirstHop = 0x5F21;   // NH-NASH-Greeley: the T-Deck's first hop
-static constexpr int      kAbMaxTargets  = 10;
-static constexpr int      kAbMaxAsks     = 20;      // direct to the station next door: cheap
+static constexpr int      kAbMaxTargets  = 10;      // the list's length (one pass)
+static constexpr int      kAbMaxAsks     = 100;     // direct to the station next door: cheap
 static constexpr uint32_t kAbMaxTraces   = 600;
 static constexpr uint32_t kAbWaitMs      = 10u * 60u * 1000u;
 static constexpr int      kAbMaxFloods   = 100;      // path discoveries (one flood each, retries included)
@@ -1491,6 +1499,8 @@ struct PcesAb {
   uint32_t t0, deadline;
   uint16_t cand[64]; int n_cand, cand_i;   // contact indexes, in the fixed order
   int      targets, asks, floods;
+  int      pass;                                 // 1 = the first time through the list
+  uint32_t pass_work;                            // asks + floods + traces at the pass's start
   uint8_t  dlen; uint8_t dpath[MAX_PATH_SIZE];   // this target's default (MeshCore) path
   const char* dsrc;                              // "stored", "pre-pces", "discovered"
   bool     need_disc;
@@ -1583,7 +1593,7 @@ void pcesAbAsk() {
   s_ab.phase = AB_NEXT;
   if (!srv) { pcesAbFinish("PCES server no longer a contact"); return; }
   if (!tp) { pcesAbLog("skip %s: target gone", s_ab.tname); return; }
-  if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (20) used"); return; }
+  if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (100) used"); return; }
   const ContactInfo& t = *tp;
   // Unknown default path: ask at 1-byte hashes, the width a discovery comes back at (the
   // touch UI's logins flood at UI_LOGIN_FLOOD_HASH_SIZE = 1).
@@ -1610,9 +1620,8 @@ void pcesAbAsk() {
 // earlier PCES install replaced, or one path discovery), then ask PCES.
 void pcesAbNext() {
   if (s_ab.stop) { pcesAbFinish("stopped with the Stop button"); return; }
-  if (s_ab.targets >= kAbMaxTargets) { pcesAbFinish("10 targets done"); return; }
   if (s_ab.traces >= kAbMaxTraces) { pcesAbFinish("trace cap (600) reached"); return; }
-  if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (20) used"); return; }
+  if (s_ab.asks >= kAbMaxAsks) { pcesAbFinish("PCES ask budget (100) used"); return; }
   ContactInfo* srv = pcesServer();
   if (!srv) { pcesAbFinish("PCES server no longer a contact"); return; }
   while (s_ab.cand_i < s_ab.n_cand) {
@@ -1646,7 +1655,15 @@ void pcesAbNext() {
     pcesAbAsk();
     return;
   }
-  pcesAbFinish("no more candidate targets");
+  // The end of the list: back to the first target, unless the pass did nothing at all
+  // (every target missing or skipped without a request), which would only spin.
+  const uint32_t work = (uint32_t)s_ab.asks + (uint32_t)s_ab.floods + s_ab.traces;
+  if (work == s_ab.pass_work) { pcesAbFinish("a whole pass sent nothing: no target can run"); return; }
+  s_ab.pass_work = work;
+  s_ab.pass++;
+  s_ab.cand_i = 0;
+  pcesAbLog("# pass %d: back to the first target", s_ab.pass);
+  s_pces->dirty = true;
 }
 // The ask's answer (or its failure).
 void pcesAbAnswer(bool ok) {
@@ -1724,12 +1741,12 @@ void pcesAbTick(uint32_t now) {
       pcesAbLog("# PCES autobench, build %s, epoch %lu", kAbBuild, (unsigned long)now_s);
       pcesAbLog("# rule: Commsol's list of 10 (2026-12-03), in order, by key: 9307 HUD-Alpine-RPT, E4A6 NH - Page Road, "
                 "09EB LDRY-North Tree, 3347 PEP-NVARC, F7C3 NH-MANCH, 5348 Signals.2.NoWeare, 486C Burns Hill Repeater, "
-                "52DF GOFF, 57EB Lowell Beta, 7623 Parmesan; first hop 5F21; up to %d targets. "
+                "52DF GOFF, 57EB Lowell Beta, 7623 Parmesan; first hop 5F21; the %d are run in order, then again from the first, until Stop or a cap. "
                 "Default path: the stored route; the route an earlier PCES install replaced; else one path discovery "
                 "(a flood; up to %d tries per target, %d floods in all), sent only after PCES answered PATH BOTH WAYS. Qualifies: PATH BOTH WAYS answered "
                 "and different from the default path.", kAbMaxTargets, kAbDiscTries, kAbMaxFloods);
-      pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; caps: %d PCES asks, %d discoveries, %lu traces",
-                kAbMaxAsks, kAbMaxFloods, (unsigned long)kAbMaxTraces);
+      pcesAbLog("# per target: 25 traces per route, ABBA, gap 30 s, timeout 20 s; each PCES request step tried up to 10 times; "
+                "caps: %d PCES asks, %d discoveries, %lu traces", kAbMaxAsks, kAbMaxFloods, (unsigned long)kAbMaxTraces);
       s_ab.phase = AB_WAIT_SERVER;
       snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Looking for the PCES server (a saved one is used at once; else waiting up to 10 min for its advert)..."));
       openPcesTool();
@@ -1750,6 +1767,7 @@ void pcesAbTick(uint32_t now) {
                                                                 : "known from an earlier advert, used without waiting",
                   (unsigned long)((now - s_ab.t0) / 1000));
         pcesAbOrder();
+        s_ab.pass = 1; s_ab.pass_work = 0;
         s_ab.phase = AB_NEXT;
         return;
       }
@@ -1839,7 +1857,7 @@ void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
   }
   pcesText(c, s_ab.msg, &g_font_12, s_ab.phase == AB_DONE ? COLOR_STATUS_OK : COLOR_STATUS_INFO);
   if (s_ab.phase == AB_RUNNING || s_ab.phase == AB_ASKING || s_ab.phase == AB_DISC_START || s_ab.phase == AB_DISCOVER) {
-    snprintf(buf, cap, TR("Target %d: %s"), s_ab.targets + (s_ab.phase == AB_RUNNING ? 0 : 1), s_ab.tname);
+    snprintf(buf, cap, TR("Pass %d, target %d of %d: %s"), s_ab.pass, s_ab.cand_i, s_ab.n_cand, s_ab.tname);
     pcesText(c, buf, &g_font_semi_14, COLOR_TEXT);
     if (s_ab.phase == AB_RUNNING) {
       snprintf(buf, cap, TR("Round %u of %u"), (unsigned)s_pces->cmp_i, (unsigned)(2 * pcesBenchRounds()));
