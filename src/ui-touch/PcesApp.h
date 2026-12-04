@@ -210,6 +210,7 @@ bool pcesAbStopping();               // fwd
 void pcesAbTraceSent();              // fwd
 void pcesAbLog(const char* fmt, ...);   // fwd
 void pcesAbStartBench(ContactInfo* t);   // fwd
+void pcesAbFinish(const char* why);   // fwd
 #endif
 void pcesBadgesChanged();            // fwd
 const PcesAccepted* pcesAcceptedFor(const uint8_t* pub);   // fwd
@@ -1510,6 +1511,7 @@ struct PcesAb {
   uint32_t traces;
   int      back[2], sent[2];              // run totals, 0 default / 1 PCES
   bool     stop;
+  bool     skip;                                 // Skip target: end this target, go to the next
   char     log[48];
   char     msg[120];
   char     tname[40];
@@ -1525,14 +1527,48 @@ void pcesAbLog(const char* fmt, ...) {
   strncat(line, "\n", sizeof line - strlen(line) - 1);
   if (s_ab.log[0]) pcesCsvWrite(s_ab.log, line, false);
 }
-bool pcesAbStopping() { return s_ab.stop || s_ab.traces >= kAbMaxTraces; }
+bool pcesAbStopping() { return s_ab.stop || s_ab.skip || s_ab.traces >= kAbMaxTraces; }
 void pcesAbTraceSent() { s_ab.traces++; }
 // The Stop button: the only way to end a run early (keys are left alone, so typing a reply
 // or waking the screen does not stop it).
 bool pcesAbStop() {
   if (s_ab.phase == AB_OFF || s_ab.phase == AB_DONE || s_ab.stop) return false;
+  if (s_ab.phase == AB_ASKING || s_ab.phase == AB_DISC_START || s_ab.phase == AB_DISCOVER) {
+    // Nothing to wait for: a request still retrying (up to 10 tries) or a discovery.
+    if (s_ab.phase == AB_ASKING) pcesEndRun(); else the_mesh.uiCancelPathDiscovery();
+    s_ab.stop = true;
+    pcesAbLog("stop during %s: %s", s_ab.tname, s_ab.phase == AB_ASKING ? "PCES request abandoned" : "discovery abandoned");
+    pcesAbFinish("stopped with the Stop button");
+    return true;
+  }
   s_ab.stop = true;
   snprintf(s_ab.msg, sizeof s_ab.msg, "%s", TR("Stopping after the current trace..."));
+  if (s_pces) s_pces->dirty = true;
+  return true;
+}
+// Skip target: tracing -> the benchmark ends after the trace in flight (its CSV is kept);
+// asking PCES or discovering -> that step is abandoned now. Then the next target.
+bool pcesAbSkip() {
+  if (s_ab.stop || s_ab.skip) return false;
+  switch (s_ab.phase) {
+    case AB_RUNNING:
+      s_ab.skip = true;
+      snprintf(s_ab.msg, sizeof s_ab.msg, TR("Skipping %s after the current trace..."), s_ab.tname);
+      break;
+    case AB_ASKING:
+      pcesEndRun();   // frees the request slot; a late reply is ignored
+      pcesAbLog("skip %s: skipped by hand while asking PCES", s_ab.tname);
+      s_ab.phase = AB_NEXT;
+      break;
+    case AB_DISC_START:
+    case AB_DISCOVER:
+      the_mesh.uiCancelPathDiscovery();
+      pcesAbLog("skip %s: skipped by hand while discovering (try %d)", s_ab.tname, s_ab.disc_try);
+      s_ab.phase = AB_NEXT;
+      break;
+    default:
+      return false;
+  }
   if (s_pces) s_pces->dirty = true;
   return true;
 }
@@ -1828,9 +1864,10 @@ void pcesAbTick(uint32_t now) {
     case AB_RUNNING:
       if (s_pces->cmp_done && !s_pces->cmp_active) {
         for (int k = 0; k < 2; ++k) { s_ab.back[k] += s_pces->cmp[k].back; s_ab.sent[k] += s_pces->cmp[k].sent; }
-        pcesAbLog("done %s: default %u/%u, pces %u/%u", s_ab.tname, (unsigned)s_pces->cmp[0].back, (unsigned)s_pces->cmp[0].sent,
+        pcesAbLog("done %s%s: default %u/%u, pces %u/%u", s_ab.tname, s_ab.skip ? " (skipped by hand)" : "", (unsigned)s_pces->cmp[0].back, (unsigned)s_pces->cmp[0].sent,
                   (unsigned)s_pces->cmp[1].back, (unsigned)s_pces->cmp[1].sent);
         s_pces->cmp_done = false;
+        s_ab.skip = false;
         s_ab.phase = AB_NEXT;
       }
       return;
@@ -1854,6 +1891,22 @@ void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
   if (s_ab.phase == AB_DONE) {   // a tap only, like Stop: keys never start or end a run
     lv_obj_t* again = setButton(c, UI_ICON_REFRESH_CW, "Run again", pcesAbRestartCb, nullptr, SET_PRIMARY);
     lv_obj_add_flag(again, NAV_SKIP_FLAG);
+  } else {
+    // Skip and Stop first, always both, always here: the lines below change length as the
+    // run moves on, and a button that moved would take a tap meant for the other.
+    // Taps only (NAV_SKIP): keyboard focus + Enter must never skip or stop.
+    const bool on_target = s_ab.phase == AB_RUNNING || s_ab.phase == AB_ASKING ||
+                           s_ab.phase == AB_DISC_START || s_ab.phase == AB_DISCOVER;
+    lv_obj_t* skip = setButton(c, UI_ICON_CHEVRON_RIGHT, "Skip target", [](lv_event_t* e) {
+      if (lv_event_get_code(e) == LV_EVENT_CLICKED) pcesAbSkip();
+    });
+    lv_obj_add_flag(skip, NAV_SKIP_FLAG);
+    if (!on_target || s_ab.skip || s_ab.stop) lv_obj_add_state(skip, LV_STATE_DISABLED);
+    lv_obj_t* stop = setButton(c, UI_ICON_X, "Stop autobench", [](lv_event_t* e) {
+      if (lv_event_get_code(e) == LV_EVENT_CLICKED) pcesAbStop();
+    }, nullptr, SET_DANGER);
+    lv_obj_add_flag(stop, NAV_SKIP_FLAG);
+    if (s_ab.stop) lv_obj_add_state(stop, LV_STATE_DISABLED);
   }
   pcesText(c, s_ab.msg, &g_font_12, s_ab.phase == AB_DONE ? COLOR_STATUS_OK : COLOR_STATUS_INFO);
   if (s_ab.phase == AB_RUNNING || s_ab.phase == AB_ASKING || s_ab.phase == AB_DISC_START || s_ab.phase == AB_DISCOVER) {
@@ -1872,13 +1925,8 @@ void pcesAbRenderCard(lv_obj_t* page, char* buf, size_t cap) {
            s_ab.back[1] + (s_ab.phase == AB_RUNNING ? s_pces->cmp[1].back : 0), s_ab.sent[1] + (s_ab.phase == AB_RUNNING ? s_pces->cmp[1].sent : 0));
   pcesText(c, buf, &g_font_12, COLOR_SUB);
   if (s_ab.phase == AB_DONE) pcesText(c, TR("Done. Nothing more is sent."), &g_font_semi_14, COLOR_STATUS_OK);
-  else if (!s_ab.stop) {
-    lv_obj_t* stop = setButton(c, UI_ICON_X, "Stop autobench", [](lv_event_t* e) {
-      if (lv_event_get_code(e) == LV_EVENT_CLICKED) pcesAbStop();
-    });
-    lv_obj_add_flag(stop, NAV_SKIP_FLAG);   // a tap only: keyboard focus + Enter must not stop the run
-    setNote(c, "Stop ends the run cleanly after the current trace; the CSVs are kept. Keys do not stop it.");
-  }
+  else setNote(c, "Skip target moves to the next target, Stop ends the run: while tracing, after the trace in "
+                  "flight; while asking PCES or discovering, at once. The CSVs are kept. Keys do neither.");
   if (s_ab.log[0]) { snprintf(buf, cap, TR("Log: %s"), s_ab.log); pcesText(c, buf, &g_font_12, COLOR_SUB); }
 }
 #endif  // PCES_AUTOBENCH

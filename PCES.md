@@ -311,8 +311,14 @@ What it does:
    - the round, n of 50;
    - this target's tally per route, and the run's tally.
 
-   Only the card's Stop button ends a run early, after the current trace. Keys never
-   do, so typing a DM reply or waking the screen with a key leaves the run going. If
+   Two buttons sit at the top of the card, always in the same place:
+   - **Skip target** ends the current target and moves to the next.
+   - **Stop autobench** (red) ends the run.
+
+   While tracing, both wait for the trace in flight, and the target's CSV is kept.
+   While asking PCES or discovering, both act at once, abandoning that step. Keys
+   never skip or stop, so typing a DM reply or waking the screen with a key leaves
+   the run going. If
    the screen is dark, the first touch only wakes it. At the end
    the card shows "done" with the totals, and nothing more is sent.
 7. **Runs once per build, plus Run again.** A run that sent anything (a request or a
