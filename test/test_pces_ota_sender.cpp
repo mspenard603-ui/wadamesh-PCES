@@ -1202,6 +1202,7 @@ static void sendRealFile(const std::vector<uint8_t>& bytes, const MotaInfo& info
     parseHex8(base_hex, io.self.fw.body_hash);
   }
   io.self.fw.target_id = info.target_id;
+  snprintf(io.self.fw.hw_id, sizeof(io.self.fw.hw_id), "%s", info.hw_id);
   uint32_t codecs = ALL_CODECS | PCES_OTA_CODEC_BIT(mesh::ota::CODEC_DETOOLS_INPLACE);
   delete io.rx;
   io.rx = new PcesOta();
