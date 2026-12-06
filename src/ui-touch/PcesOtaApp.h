@@ -733,7 +733,7 @@ void otaRenderFilePicker() {
 }
 
 void otaRenderRepeaterPicker() {
-  lv_obj_t* card = setCardIn(s_ota_page, TR("Choose the repeater"));
+  lv_obj_t* card = setCardIn(s_ota_page, TR("Choose the repeater (favourites)"));
   setButton(card, UI_ICON_X, "Cancel", otaPickCancelCb);
   const uint32_t n = the_mesh.getNumContacts();
   char buf[96];
@@ -744,13 +744,17 @@ void otaRenderRepeaterPicker() {
     if (!the_mesh.getContactByIdx(i, c) || c.type != ADV_TYPE_REPEATER) {
       continue;
     }
+    // Only favourites: a busy mesh lists far too many repeaters to pick from.
+    if (!touchPrefsIsFavorite(c.id.pub_key)) {
+      continue;
+    }
     pcesFmtContactRoute(c, rt, sizeof(rt));
     snprintf(buf, sizeof(buf), "%s  (%s)", pcesName(c), rt);
     setButton(card, UI_ICON_RADIO_TOWER, buf, otaRepeaterChosenCb, (void*)(uintptr_t)i);
     shown++;
   }
   if (shown == 0) {
-    setNote(card, "No repeaters in contacts.");
+    setNote(card, "No favourite repeaters. Star the repeater in Contacts, then come back here.");
   }
 }
 
