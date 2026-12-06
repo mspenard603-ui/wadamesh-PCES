@@ -1,0 +1,1548 @@
+#include "PcesOtaSender.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+namespace pces_ota {
+
+namespace {
+
+// Pacing (sender spec, section 6). A stock relay forwards a direct packet after up to
+// TXDELAY_SLOTS x airtime x direct.txdelay (0.3, kept here in tenths).
+const uint32_t TXDELAY_SLOTS = 5;
+const uint32_t DIRECT_TXDELAY_TENTHS = 3;
+const uint32_t SPACING_MAX_TRANSMITTERS = 3;
+const uint32_t SPACING_FACTOR = 2;
+const uint32_t ANSWER_TURNAROUND_MS = 300;
+const uint32_t ANSWER_MARGIN_MS = 3000;
+
+// Airtime estimate of an encrypted packet: payload plus the 4-byte timestamp rounded up to the
+// cipher block, plus about 16 bytes of header, hashes and MAC, plus the path.
+const uint32_t TIMESTAMP_LEN = 4;
+const uint32_t CIPHER_BLOCK = 16;
+const uint32_t PACKET_OVERHEAD = 16;
+
+// A login: the timestamp and up to 15 characters of password. Its answer is about 13 bytes.
+const uint32_t LOGIN_REQUEST_LEN = 4 + 15;
+const uint32_t LOGIN_ANSWER_LEN = 13;
+// A first login's answer floods back once: give it longer.
+const uint32_t FLOOD_ANSWER_EXTRA_MS = 20000;
+// Commsol waits about this long after the login answer before its PATH packet.
+const uint32_t SEED_DELAY_MS = 5000;
+// A PATH packet carrying the reverse route: no request payload to speak of.
+const uint32_t PATH_PACKET_LEN = 4;
+// A CLI command and its reply.
+const uint32_t CLI_REQUEST_LEN = 20;
+const uint32_t CLI_ANSWER_LEN = 100;
+const uint32_t CLI_EXTRA_MS = 8000;
+
+// Answer lengths after the tag.
+const uint32_t ANSWER_HEADER = 3;
+const uint32_t INFO_ANSWER_LEN = 45;
+const uint32_t MANIFEST_ANSWER_LEN = 3;
+const uint32_t LEAVES_ANSWER_LEN = 5;
+const uint32_t DATA_ANSWER_LEN = 9;
+const uint32_t STATUS_ANSWER_FIXED = 13;
+const uint32_t ABORT_ANSWER_LEN = 3;
+
+// Stop rules (section 5).
+const uint8_t QUIET_WINDOWS_LIMIT = 3;
+const uint32_t QUIET_WAIT_S = 30 * 60;
+const uint32_t NO_ANSWER_LIMIT_S = 24 * 60 * 60;
+const uint8_t SEND_FAILURE_LIMIT = 10;
+const uint8_t ABORT_TRIES = 3;
+
+// Transmissions of our own wait from this long before a window.
+const uint32_t HOLD_LEAD_MS = 2000;
+
+// The clock: anything before 2025-01-01 is not a set clock. A clock this far behind the last
+// timestamp sent to the repeater is wrong, not merely a burst running ahead.
+const uint32_t CLOCK_SET_MIN_UNIX = 1735689600;
+const uint32_t CLOCK_BEHIND_LIMIT_S = 3600;
+
+// The install (section 7): the operator's steps, paced by these gaps instead of the budget.
+const uint32_t INSTALL_GAP_MS = 30000;
+const uint32_t INSTALL_REBOOT_WAIT_MS = 120000;
+const uint8_t INSTALL_TRIES = 3;
+
+const uint32_t MS_PER_S = 1000;
+const uint32_t S_PER_HOUR = 3600;
+
+const uint8_t LS_SEED_FIRST = 0;
+const uint8_t LS_LOGIN = 1;
+const uint8_t LS_WAIT_ANSWER = 2;
+const uint8_t LS_WAIT_SEED = 3;
+
+uint16_t readU16(const uint8_t* p) {
+  uint16_t v = p[0];
+  v |= (uint16_t)(p[1] << 8);
+  return v;
+}
+
+uint32_t readU32(const uint8_t* p) {
+  uint32_t v = p[0];
+  v |= (uint32_t)p[1] << 8;
+  v |= (uint32_t)p[2] << 16;
+  v |= (uint32_t)p[3] << 24;
+  return v;
+}
+
+void writeU16(uint8_t* p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xFF);
+  p[1] = (uint8_t)(v >> 8);
+}
+
+// True when a comes at or after b on the wrapping millisecond clock.
+bool reached(uint32_t a, uint32_t b) {
+  return (int32_t)(a - b) >= 0;
+}
+
+bool startsWith(const char* text, const char* prefix) {
+  return strncmp(text, prefix, strlen(prefix)) == 0;
+}
+
+bool validBudget(uint8_t w) {
+  if (w < 1 || w > 60) {
+    return false;
+  }
+  return (60 % w) == 0;
+}
+
+}  // namespace
+
+bool routeValid(const OtaRoute& r) {
+  if (r.hash_size < 1 || r.hash_size > 3) {
+    return false;
+  }
+  return (uint32_t)r.hops * r.hash_size <= MAX_ROUTE_BYTES;
+}
+
+bool routeEqual(const OtaRoute& a, const OtaRoute& b) {
+  if (a.hops != b.hops) {
+    return false;
+  }
+  if (a.hash_size != b.hash_size) {
+    return false;
+  }
+  return memcmp(a.path, b.path, (size_t)a.hops * a.hash_size) == 0;
+}
+
+const char* phaseText(OtaPhase p) {
+  switch (p) {
+    case PH_NONE: return "No session";
+    case PH_LOGIN: return "Logging in";
+    case PH_INFO: return "Asking INFO";
+    case PH_MANIFEST: return "Sending the manifest";
+    case PH_LEAVES: return "Sending the leaves";
+    case PH_STATUS: return "Asking which blocks are there";
+    case PH_DATA: return "Sending blocks";
+    case PH_QUIET_WAIT: return "No answers: resting 30 min";
+    case PH_ROUTE: return "Choosing a fresh route";
+    case PH_COMPLETE: return "Staged and checked: ready to install";
+    case PH_INSTALL: return "Installing";
+    case PH_INSTALLED: return "Installed";
+    case PH_ABORT: return "Aborting";
+    case PH_STOPPED: return "Stopped";
+  }
+  return "?";
+}
+
+const char* stopText(StopReason r) {
+  switch (r) {
+    case STOP_NONE: return "";
+    case STOP_FLOOD: return "A send went out as a flood. Stopped at once.";
+    case STOP_NO_ROUTE: return "No route stored for the repeater: a send would flood.";
+    case STOP_ROUTE_REPLACED: return "The route to the repeater changed and could not be set back.";
+    case STOP_SEND_FAILING: return "Sends keep failing on this radio.";
+    case STOP_LOGIN_REFUSED: return "The repeater refused the admin login (password?).";
+    case STOP_NOT_ADMIN: return "Logged in as guest, not admin: no OTA answers.";
+    case STOP_IMAGE_UNREADABLE: return "The repeater can't read its running image; a delta can't apply.";
+    case STOP_WRONG_TARGET: return "The file is for another target.";
+    case STOP_WRONG_BASE: return "The delta was made from another image than the one running.";
+    case STOP_OTHER_STAGED: return "Another firmware is staged on the repeater: abort it first.";
+    case STOP_REPEATER_FAILED: return "The repeater's staged data is bad: abort and start again.";
+    case STOP_BAD_MANIFEST: return "The repeater refused the manifest (board, target, base or codec).";
+    case STOP_NO_FIT: return "The file doesn't fit the repeater's staging space.";
+    case STOP_REPEATER_IO: return "The repeater could not write to its staging store.";
+    case STOP_PROTOCOL: return "The repeater answered something unexpected.";
+    case STOP_NO_ANSWER_24H: return "No answer for 24 hours.";
+    case STOP_CLOCK_NOT_SET: return "The clock is not set: requests need real timestamps.";
+    case STOP_CLOCK_BEHIND: return "The clock is behind the last request sent to this repeater.";
+    case STOP_TIMESTAMP: return "A request went out without a newer timestamp.";
+    case STOP_FILE_READ: return "The .mota file could not be read.";
+    case STOP_ABORTED: return "Aborted: the repeater dropped the staged firmware.";
+    case STOP_ABORT_UNANSWERED: return "Abort sent, never confirmed: use `ota abort` at the repeater.";
+    case STOP_INSTALL_REFUSED: return "The repeater refused the install.";
+    case STOP_INSTALL_UNANSWERED: return "No answer after the install: check the repeater.";
+  }
+  return "?";
+}
+
+OtaSender::OtaSender(OtaSenderIo& io)
+    : _io(io),
+      _have_session(false),
+      _paused(true),
+      _logged_in(false),
+      _after_login(PH_INFO),
+      _abort_requested(false),
+      _present(NULL),
+      _present_count(0),
+      _leaves_confirmed(0),
+      _cur_block(0),
+      _cur_held(0),
+      _probe_next(false),
+      _status_done(NULL),
+      _status_ranges(0),
+      _abort_tries(0),
+      _send_failures(0),
+      _next_window_ms(0),
+      _install_wait_until_ms(0),
+      _cli_seq(0),
+      _install_tries(0) {
+  memset(&_st, 0, sizeof(_st));
+  memset(&_file, 0, sizeof(_file));
+  memset(&_info_seen, 0, sizeof(_info_seen));
+  memset(&_win, 0, sizeof(_win));
+  _cli_prefix[0] = 0;
+  _cli_reply[0] = 0;
+}
+
+OtaSender::~OtaSender() {
+  freeBitmaps();
+}
+
+void OtaSender::freeBitmaps() {
+  free(_present);
+  _present = NULL;
+  free(_status_done);
+  _status_done = NULL;
+}
+
+bool OtaSender::allocBitmaps() {
+  freeBitmaps();
+  uint32_t bytes = (_file.block_count + 7) / 8;
+  _present = (uint8_t*)calloc(bytes, 1);
+  _status_ranges = (_file.block_count + STATUS_BLOCKS_PER_REQUEST - 1) / STATUS_BLOCKS_PER_REQUEST;
+  _status_done = (uint8_t*)calloc(_status_ranges, 1);
+  if (_present == NULL || _status_done == NULL) {
+    freeBitmaps();
+    return false;
+  }
+  return true;
+}
+
+void OtaSender::resetRam() {
+  _logged_in = false;
+  _abort_requested = false;
+  _present_count = 0;
+  _leaves_confirmed = 0;
+  _cur_block = 0;
+  _cur_held = 0;
+  _probe_next = false;
+  _abort_tries = 0;
+  _send_failures = 0;
+  _next_window_ms = _io.nowMs();
+  memset(&_win, 0, sizeof(_win));
+  memset(&_info_seen, 0, sizeof(_info_seen));
+}
+
+bool OtaSender::startNew(const MotaInfo& info, const char* file_name, const uint8_t repeater_pub[32],
+                         const OtaRoute& route, uint8_t windows_per_hour) {
+  if (!routeValid(route)) {
+    return false;
+  }
+  _file = info;
+  if (!allocBitmaps()) {
+    return false;
+  }
+  memset(&_st, 0, sizeof(_st));
+  _st.version = STATE_VERSION;
+  _st.phase = PH_LOGIN;
+  _st.stop_reason = STOP_NONE;
+  _st.windows_per_hour = DEFAULT_WINDOWS_PER_HOUR;
+  if (validBudget(windows_per_hour)) {
+    _st.windows_per_hour = windows_per_hour;
+  }
+  memcpy(_st.repeater_pub, repeater_pub, 32);
+  snprintf(_st.file_name, FILE_NAME_LEN, "%s", file_name);
+  memcpy(_st.mid, info.mid, MOTA_MID_LEN);
+  _st.file_len = info.total;
+  _st.fw_version = info.fw_version;
+  _st.block_count = (uint16_t)info.block_count;
+  _st.route = route;
+  uint32_t now_unix = _io.unixNow();
+  _st.session_start_unix = now_unix;
+  _st.last_answer_unix = now_unix;
+  _have_session = true;
+  _paused = true;
+  _after_login = PH_INFO;
+  resetRam();
+  save();
+  return true;
+}
+
+bool OtaSender::load(const OtaSenderState& saved, const MotaInfo& info) {
+  if (saved.version != STATE_VERSION) {
+    return false;
+  }
+  if (memcmp(saved.mid, info.mid, MOTA_MID_LEN) != 0) {
+    return false;
+  }
+  if (saved.file_len != info.total) {
+    return false;
+  }
+  if (!routeValid(saved.route)) {
+    return false;
+  }
+  _file = info;
+  if (!allocBitmaps()) {
+    return false;
+  }
+  _st = saved;
+  _have_session = true;
+  _paused = true;
+  resetRam();
+
+  // The budget counts from the last window before the restart. Its time was kept in whole
+  // seconds, so one more second covers the part the clock rounded away.
+  uint32_t now_unix = _io.unixNow();
+  uint32_t interval_s = windowIntervalMs() / MS_PER_S + 1;
+  if (_st.last_window_unix != 0 && now_unix < _st.last_window_unix + interval_s) {
+    uint32_t wait_s = _st.last_window_unix + interval_s - now_unix;
+    _next_window_ms = _io.nowMs() + wait_s * MS_PER_S;
+  }
+  return true;
+}
+
+void OtaSender::save() {
+  if (_have_session) {
+    _io.saveState(_st);
+  }
+}
+
+void OtaSender::setPhase(OtaPhase p) {
+  _st.phase = p;
+  save();
+}
+
+void OtaSender::stop(StopReason r) {
+  _st.stop_reason = r;
+  _win.open = false;
+  _abort_requested = false;
+  setPhase(PH_STOPPED);
+}
+
+bool OtaSender::active() const {
+  if (!_have_session) {
+    return false;
+  }
+  OtaPhase p = (OtaPhase)_st.phase;
+  if (p == PH_NONE || p == PH_STOPPED || p == PH_INSTALLED) {
+    return false;
+  }
+  return true;
+}
+
+void OtaSender::resume() {
+  if (!_have_session) {
+    return;
+  }
+  OtaPhase p = (OtaPhase)_st.phase;
+  if (p == PH_STOPPED || p == PH_INSTALLED || p == PH_NONE) {
+    return;
+  }
+  _paused = false;
+  if (p == PH_COMPLETE) {
+    return;   // nothing goes on air until the operator confirms the install
+  }
+  if (_st.install_step != INS_NONE) {
+    // The install had begun: log in again (on ESP32 that keeps a new image), then go on: `ver`
+    // when `ota install` was answered OK, else `ota install` again (an earlier install that ran
+    // answers "nothing complete staged", and `ver` follows).
+    if (_st.install_ok_seen) {
+      startInstallLogin(INS_SEND_VER);
+    } else {
+      startInstallLogin(INS_SEND);
+    }
+    return;
+  }
+  if (p == PH_QUIET_WAIT) {
+    return;
+  }
+  // Every other phase: log in again (seeding the route back), then INFO tells where it stands.
+  if (p == PH_ABORT) {
+    beginLogin(PH_ABORT);
+  } else {
+    beginLogin(PH_INFO);
+  }
+}
+
+void OtaSender::pause() {
+  if (!_have_session) {
+    return;
+  }
+  _paused = true;
+  _win.open = false;
+  _logged_in = false;
+  save();
+}
+
+void OtaSender::abort() {
+  if (!_have_session) {
+    return;
+  }
+  if ((OtaPhase)_st.phase == PH_INSTALL || (OtaPhase)_st.phase == PH_INSTALLED) {
+    return;
+  }
+  _paused = false;
+  _abort_requested = true;
+  _abort_tries = 0;
+  _st.stop_reason = STOP_NONE;
+  // The operator's abort doesn't wait for the budget.
+  _next_window_ms = _io.nowMs();
+  if (!_win.open) {
+    if (_logged_in) {
+      setPhase(PH_ABORT);
+    } else {
+      beginLogin(PH_ABORT);
+    }
+  }
+}
+
+void OtaSender::confirmInstall() {
+  if (!_have_session || (OtaPhase)_st.phase != PH_COMPLETE) {
+    return;
+  }
+  _paused = false;
+  _st.install_step = INS_SEND;
+  _st.install_next = INS_NONE;
+  _st.install_sends = 0;
+  _st.install_ok_seen = 0;
+  _install_tries = 0;
+  _next_window_ms = _io.nowMs();
+  setPhase(PH_INSTALL);
+}
+
+void OtaSender::setWindowsPerHour(uint8_t windows_per_hour) {
+  if (!validBudget(windows_per_hour)) {
+    return;
+  }
+  _st.windows_per_hour = windows_per_hour;
+  save();
+}
+
+void OtaSender::setRoute(const OtaRoute& route) {
+  if (!routeValid(route)) {
+    return;
+  }
+  _st.route = route;
+  _logged_in = false;
+  save();
+}
+
+uint32_t OtaSender::windowIntervalMs() const {
+  uint32_t w = _st.windows_per_hour;
+  if (!validBudget((uint8_t)w)) {
+    w = DEFAULT_WINDOWS_PER_HOUR;
+  }
+  return S_PER_HOUR / w * MS_PER_S;
+}
+
+uint32_t OtaSender::relays() const {
+  return _st.route.hops;
+}
+
+uint32_t OtaSender::packetLen(uint32_t payload_len) const {
+  uint32_t ciphered = TIMESTAMP_LEN + payload_len;
+  ciphered = (ciphered + CIPHER_BLOCK - 1) / CIPHER_BLOCK * CIPHER_BLOCK;
+  uint32_t path_bytes = (uint32_t)_st.route.hops * _st.route.hash_size;
+  return ciphered + PACKET_OVERHEAD + path_bytes;
+}
+
+uint32_t OtaSender::hopMs(uint32_t payload_len) {
+  uint32_t airtime = _io.airtimeMs(packetLen(payload_len));
+  uint32_t relay_delay = airtime * TXDELAY_SLOTS * DIRECT_TXDELAY_TENTHS / 10;
+  return airtime + relay_delay;
+}
+
+uint32_t OtaSender::requestSpacingMs(uint32_t request_len) {
+  uint32_t transmitters = relays() + 1;
+  if (transmitters > SPACING_MAX_TRANSMITTERS) {
+    transmitters = SPACING_MAX_TRANSMITTERS;
+  }
+  return transmitters * hopMs(request_len) * SPACING_FACTOR;
+}
+
+uint32_t OtaSender::answerTimeoutMs(uint32_t request_len, uint32_t answer_len) {
+  uint32_t legs = relays() + 1;
+  uint32_t out = legs * hopMs(request_len);
+  uint32_t back = legs * hopMs(answer_len);
+  return out + ANSWER_TURNAROUND_MS + back + ANSWER_MARGIN_MS;
+}
+
+uint32_t OtaSender::secondsToNextWindow() {
+  if (_win.open) {
+    return 0;
+  }
+  uint32_t now = _io.nowMs();
+  if (reached(now, _next_window_ms)) {
+    return 0;
+  }
+  return (_next_window_ms - now + MS_PER_S - 1) / MS_PER_S;
+}
+
+bool OtaSender::holdActive() {
+  if (!_have_session || _paused || !active()) {
+    return false;
+  }
+  if (_win.open) {
+    return true;
+  }
+  OtaPhase p = (OtaPhase)_st.phase;
+  if (p == PH_QUIET_WAIT || p == PH_COMPLETE || p == PH_ROUTE) {
+    return false;
+  }
+  uint32_t now = _io.nowMs();
+  return reached(now + HOLD_LEAD_MS, _next_window_ms);
+}
+
+// ---- timestamps, clock and route --------------------------------------------------------------
+
+void OtaSender::recordTimestamp(uint32_t ts) {
+  if (ts > _st.last_ts) {
+    _st.last_ts = ts;
+  }
+}
+
+bool OtaSender::checkClockAndRoute() {
+  uint32_t now_unix = _io.unixNow();
+  if (now_unix < CLOCK_SET_MIN_UNIX) {
+    stop(STOP_CLOCK_NOT_SET);
+    return false;
+  }
+  if (now_unix <= _st.last_ts) {
+    // The stack stamps a request with the clock (or one more than its last stamp). After a restart
+    // that is the clock alone, so it must be past the last timestamp the repeater saw.
+    if (_st.last_ts - now_unix > CLOCK_BEHIND_LIMIT_S) {
+      stop(STOP_CLOCK_BEHIND);
+      return false;
+    }
+    _next_window_ms = _io.nowMs() + (_st.last_ts - now_unix + 1) * MS_PER_S;
+    return false;
+  }
+  if (!_io.routeIs(_st.route)) {
+    if (!_io.setRoute(_st.route) || !_io.routeIs(_st.route)) {
+      stop(STOP_ROUTE_REPLACED);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool OtaSender::windowDue() {
+  return reached(_io.nowMs(), _next_window_ms);
+}
+
+void OtaSender::scheduleNextWindow() {
+  _next_window_ms = _io.nowMs() + windowIntervalMs();
+}
+
+// A send's outcome: false when the window can't go on.
+bool OtaSender::handleSendResult(SendResult r) {
+  if (r == SEND_DIRECT) {
+    _send_failures = 0;
+    return true;
+  }
+  if (r == SEND_FLOOD) {
+    stop(STOP_FLOOD);
+    return false;
+  }
+  if (r == SEND_NO_ROUTE) {
+    stop(STOP_NO_ROUTE);
+    return false;
+  }
+  _send_failures++;
+  if (_send_failures >= SEND_FAILURE_LIMIT) {
+    stop(STOP_SEND_FAILING);
+  }
+  return false;
+}
+
+void OtaSender::noteAnswer() {
+  _st.quiet_windows = 0;
+  _st.last_answer_unix = _io.unixNow();
+  _st.answers++;
+  _win.any_answer = true;
+}
+
+void OtaSender::noteQuietWindow() {
+  _st.quiet_windows++;
+  if (_st.quiet_windows < QUIET_WINDOWS_LIMIT) {
+    return;
+  }
+  // Three windows in a row without any answer: rest, then a fresh route and a new login.
+  _st.quiet_windows = 0;
+  _st.quiet_until_unix = _io.unixNow() + QUIET_WAIT_S;
+  _logged_in = false;
+  _probe_next = false;
+  setPhase(PH_QUIET_WAIT);
+}
+
+// ---- windows ------------------------------------------------------------------------------------
+
+void OtaSender::openWindow(WindowKind kind, uint8_t op) {
+  memset(&_win, 0, sizeof(_win));
+  _win.open = true;
+  _win.kind = kind;
+  _win.op = op;
+  _win.next_send_ms = _io.nowMs();
+  _st.last_window_unix = _io.unixNow();
+  _st.windows_sent++;
+  scheduleNextWindow();
+}
+
+void OtaSender::addRequestHeader(Request& r, uint8_t op, bool zero_mid) {
+  r.data[0] = REQ_TYPE_OTA;
+  r.data[1] = op;
+  if (zero_mid) {
+    memset(&r.data[2], 0, MOTA_MID_LEN);
+  } else {
+    memcpy(&r.data[2], _file.mid, MOTA_MID_LEN);
+  }
+  r.len = 2 + MOTA_MID_LEN;
+  r.answer_len = 0;
+  r.sent = false;
+  r.answered = false;
+  r.tag = 0;
+}
+
+void OtaSender::planInfo() {
+  openWindow(WK_REQUESTS, OP_INFO);
+  Request& r = _win.req[0];
+  addRequestHeader(r, OP_INFO, true);
+  r.answer_len = INFO_ANSWER_LEN;
+  _win.count = 1;
+}
+
+void OtaSender::planManifest() {
+  openWindow(WK_REQUESTS, OP_MANIFEST);
+  for (uint32_t f = 0; f < MANIFEST_FRAGMENTS; f++) {
+    Request& r = _win.req[f];
+    addRequestHeader(r, OP_MANIFEST, false);
+    uint32_t offset = f * FRAGMENT_LEN;
+    uint32_t len = MOTA_MANIFEST_LEN - offset;
+    if (len > FRAGMENT_LEN) {
+      len = FRAGMENT_LEN;
+    }
+    r.data[r.len] = (uint8_t)f;
+    r.data[r.len + 1] = (uint8_t)MANIFEST_FRAGMENTS;
+    memcpy(&r.data[r.len + 2], &_file.manifest[offset], len);
+    r.len = (uint8_t)(r.len + 2 + len);
+    r.answer_len = MANIFEST_ANSWER_LEN;
+  }
+  _win.count = MANIFEST_FRAGMENTS;
+}
+
+void OtaSender::planLeaves() {
+  openWindow(WK_REQUESTS, OP_LEAVES);
+  uint32_t first = _leaves_confirmed;
+  uint8_t count = 0;
+  while (count < MAX_REQUESTS_PER_WINDOW && first < _file.block_count) {
+    uint32_t n = _file.block_count - first;
+    if (n > LEAVES_PER_REQUEST) {
+      n = LEAVES_PER_REQUEST;
+    }
+    Request& r = _win.req[count];
+    addRequestHeader(r, OP_LEAVES, false);
+    writeU16(&r.data[r.len], (uint16_t)first);
+    r.data[r.len + 2] = (uint8_t)n;
+    uint32_t offset = _file.leaves_offset + first * MOTA_LEAF_LEN;
+    if (!_io.readFile(offset, &r.data[r.len + 3], n * MOTA_LEAF_LEN)) {
+      stop(STOP_FILE_READ);
+      return;
+    }
+    r.len = (uint8_t)(r.len + 3 + n * MOTA_LEAF_LEN);
+    first += n;
+    count++;
+  }
+  // The last request asks for the answer.
+  Request& last = _win.req[count - 1];
+  last.data[2 + MOTA_MID_LEN + 2] |= ANSWER_WANTED;
+  last.answer_len = LEAVES_ANSWER_LEN;
+  _win.count = count;
+}
+
+void OtaSender::planStatus() {
+  openWindow(WK_REQUESTS, OP_STATUS);
+  uint8_t count = 0;
+  for (uint32_t k = 0; k < _status_ranges && count < MAX_REQUESTS_PER_WINDOW; k++) {
+    if (_status_done[k]) {
+      continue;
+    }
+    Request& r = _win.req[count];
+    addRequestHeader(r, OP_STATUS, false);
+    uint32_t from = k * STATUS_BLOCKS_PER_REQUEST;
+    writeU16(&r.data[r.len], (uint16_t)from);
+    r.len = (uint8_t)(r.len + 2);
+    uint32_t bits = _file.block_count - from;
+    if (bits > STATUS_BLOCKS_PER_REQUEST) {
+      bits = STATUS_BLOCKS_PER_REQUEST;
+    }
+    r.answer_len = (uint8_t)(STATUS_ANSWER_FIXED + (bits + 7) / 8);
+    count++;
+  }
+  _win.count = count;
+}
+
+void OtaSender::planData() {
+  if (_cur_block >= _file.block_count || (_present != NULL && (_present[_cur_block >> 3] >> (_cur_block & 7)) & 1)) {
+    _cur_block = nextMissingBlock(0);
+    _cur_held = 0;
+    _probe_next = false;
+  }
+  if (_cur_block >= _file.block_count) {
+    setPhase(PH_INFO);   // nothing missing as far as we know: the repeater says whether it's complete
+    return;
+  }
+  openWindow(WK_REQUESTS, OP_DATA);
+  uint32_t block = _cur_block;
+  uint32_t frags = _file.fragCount(block);
+  uint32_t block_len = _file.blockLen(block);
+  uint32_t block_offset = _file.payload_offset + block * _file.block_size;
+
+  // The fragments to send: one probe (the block's last) after a window without an answer, else
+  // every fragment not yet held, starting at block mod fragments and wrapping.
+  uint8_t order[MAX_REQUESTS_PER_WINDOW];
+  uint8_t n = 0;
+  if (_probe_next) {
+    order[n] = (uint8_t)(frags - 1);
+    n++;
+  } else {
+    uint32_t start = block % frags;
+    for (uint32_t k = 0; k < frags; k++) {
+      uint32_t f = (start + k) % frags;
+      bool held = ((_cur_held >> f) & 1) != 0;
+      if (!held) {
+        order[n] = (uint8_t)f;
+        n++;
+      }
+    }
+    if (n == 0) {
+      // Everything held but not yet written: ask with the last fragment.
+      order[n] = (uint8_t)(frags - 1);
+      n++;
+    }
+  }
+
+  for (uint8_t i = 0; i < n; i++) {
+    uint32_t f = order[i];
+    Request& r = _win.req[i];
+    addRequestHeader(r, OP_DATA, false);
+    uint32_t offset = f * FRAGMENT_LEN;
+    uint32_t len = block_len - offset;
+    if (len > FRAGMENT_LEN) {
+      len = FRAGMENT_LEN;
+    }
+    writeU16(&r.data[r.len], (uint16_t)block);
+    r.data[r.len + 2] = (uint8_t)f;
+    if (!_io.readFile(block_offset + offset, &r.data[r.len + 3], len)) {
+      stop(STOP_FILE_READ);
+      return;
+    }
+    r.len = (uint8_t)(r.len + 3 + len);
+  }
+  Request& last = _win.req[n - 1];
+  last.data[2 + MOTA_MID_LEN + 2] |= ANSWER_WANTED;
+  last.answer_len = DATA_ANSWER_LEN;
+  _win.count = n;
+}
+
+void OtaSender::planAbort() {
+  openWindow(WK_REQUESTS, OP_ABORT);
+  Request& r = _win.req[0];
+  addRequestHeader(r, OP_ABORT, false);
+  r.answer_len = ABORT_ANSWER_LEN;
+  _win.count = 1;
+}
+
+void OtaSender::planWindowForPhase() {
+  OtaPhase p = (OtaPhase)_st.phase;
+  if (_abort_requested && p != PH_LOGIN && p != PH_ABORT) {
+    if (_logged_in) {
+      setPhase(PH_ABORT);
+    } else {
+      beginLogin(PH_ABORT);
+    }
+    p = (OtaPhase)_st.phase;
+  }
+  switch (p) {
+    case PH_LOGIN:
+      openWindow(WK_LOGIN, 0);
+      if (_st.logged_in_before) {
+        _win.login_step = LS_SEED_FIRST;
+      } else {
+        _win.login_step = LS_LOGIN;
+      }
+      break;
+    case PH_INFO:
+      planInfo();
+      break;
+    case PH_MANIFEST:
+      planManifest();
+      break;
+    case PH_LEAVES:
+      planLeaves();
+      break;
+    case PH_STATUS:
+      planStatus();
+      break;
+    case PH_DATA:
+      planData();
+      break;
+    case PH_ABORT:
+      planAbort();
+      break;
+    default:
+      break;
+  }
+  save();
+}
+
+void OtaSender::beginLogin(OtaPhase after) {
+  _after_login = after;
+  _logged_in = false;
+  setPhase(PH_LOGIN);
+}
+
+// Sends the window's requests that are due, spaced so a relay can forward each before the next.
+void OtaSender::sendDue() {
+  uint32_t now = _io.nowMs();
+  while (_win.open && _win.next < _win.count && reached(now, _win.next_send_ms)) {
+    Request& r = _win.req[_win.next];
+    uint32_t tag = 0;
+    SendResult res = _io.sendRequest(r.data, r.len, tag);
+    if (!handleSendResult(res)) {
+      if (_win.open) {
+        // A local failure: drop the window, try again at the next slot.
+        _win.open = false;
+        _next_window_ms = now + windowIntervalMs();
+      }
+      return;
+    }
+    if (tag <= _st.last_ts) {
+      stop(STOP_TIMESTAMP);
+      return;
+    }
+    recordTimestamp(tag);
+    r.tag = tag;
+    r.sent = true;
+    _win.next++;
+    if (_win.next < _win.count) {
+      _win.next_send_ms = now + requestSpacingMs(r.len);
+    } else {
+      // Every request is out: wait for the answers, the longest from the last one.
+      uint32_t answer_len = r.answer_len;
+      if (answer_len == 0) {
+        answer_len = MANIFEST_ANSWER_LEN;
+      }
+      _win.deadline_ms = now + answerTimeoutMs(r.len, answer_len);
+    }
+  }
+}
+
+bool OtaSender::onAnswer(uint32_t tag, const uint8_t* data, uint32_t len) {
+  if (!_have_session || !_win.open || _win.kind != WK_REQUESTS) {
+    return false;
+  }
+  Request* match = NULL;
+  for (uint8_t i = 0; i < _win.count; i++) {
+    if (_win.req[i].sent && _win.req[i].tag == tag) {
+      match = &_win.req[i];
+    }
+  }
+  if (match == NULL) {
+    return false;
+  }
+  if (match->answered) {
+    return true;   // a duplicate
+  }
+  if (len < ANSWER_HEADER || data[0] != 1) {
+    return true;   // ours, but not an answer this sender understands
+  }
+  match->answered = true;
+  noteAnswer();
+
+  // The answer is processed now, so it needn't be kept: each op's handler reads what it needs.
+  uint8_t status = data[1];
+  uint8_t rstate = data[2];
+  switch (_win.op) {
+    case OP_INFO:
+      afterInfo(data, len);
+      _win.open = false;
+      break;
+    case OP_MANIFEST: {
+      bool last = match == &_win.req[_win.count - 1];
+      if (status != ST_OK) {
+        // A refusal ends the window now.
+        _win.deadline_ms = _io.nowMs();
+        _win.next = _win.count;
+        if (status == ST_BUSY) {
+          setPhase(PH_INFO);
+        } else if (status == ST_BAD_MANIFEST) {
+          stop(STOP_BAD_MANIFEST);
+        } else if (status == ST_NO_FIT) {
+          stop(STOP_NO_FIT);
+        } else if (status == ST_IO_ERROR) {
+          stop(STOP_REPEATER_IO);
+        } else {
+          stop(STOP_PROTOCOL);
+        }
+        _win.open = false;
+        break;
+      }
+      if (last) {
+        if (rstate == RS_LEAVES) {
+          _leaves_confirmed = 0;
+          setPhase(PH_LEAVES);
+        } else if (rstate == RS_RECEIVING) {
+          setPhase(PH_STATUS);
+        } else if (rstate == RS_COMPLETE) {
+          setPhase(PH_INFO);
+        }
+        // State manifest after the last fragment: the first was lost; the window again.
+      }
+      break;
+    }
+    case OP_LEAVES: {
+      if (len < LEAVES_ANSWER_LEN) {
+        break;
+      }
+      uint32_t have = readU16(&data[3]);
+      uint32_t first = _leaves_confirmed;
+      uint32_t end = first;
+      for (uint8_t i = 0; i < _win.count; i++) {
+        end += _win.req[i].data[2 + MOTA_MID_LEN + 2] & 0x3F;
+      }
+      if (status == ST_BAD_LEAVES) {
+        if (rstate == RS_FAILED) {
+          stop(STOP_REPEATER_FAILED);
+        } else {
+          _leaves_confirmed = 0;
+        }
+      } else if (status == ST_BAD_STATE) {
+        setPhase(PH_INFO);
+      } else if (status == ST_NO_FIT) {
+        stop(STOP_NO_FIT);
+      } else if (status != ST_OK) {
+        stop(STOP_PROTOCOL);
+      } else if (rstate == RS_RECEIVING || rstate == RS_COMPLETE) {
+        _leaves_confirmed = _file.block_count;
+        memset(_status_done, 0, _status_ranges);
+        setPhase(PH_STATUS);
+      } else if (have < first) {
+        _leaves_confirmed = 0;   // the repeater lost its leaves (a reboot): all again
+      } else if (have >= end) {
+        _leaves_confirmed = end;
+      }
+      // Short of the window: the window again from the first not confirmed.
+      _win.open = false;
+      break;
+    }
+    case OP_STATUS: {
+      if (status == ST_BAD_STATE) {
+        setPhase(PH_INFO);
+        _win.open = false;
+        break;
+      }
+      if (status != ST_OK || len < STATUS_ANSWER_FIXED) {
+        stop(STOP_PROTOCOL);
+        break;
+      }
+      uint32_t from = readU16(&data[7]);
+      uint32_t bits = readU16(&data[9]);
+      uint32_t range = from / STATUS_BLOCKS_PER_REQUEST;
+      if (from % STATUS_BLOCKS_PER_REQUEST != 0 || range >= _status_ranges ||
+          len < STATUS_ANSWER_FIXED + (bits + 7) / 8) {
+        stop(STOP_PROTOCOL);
+        break;
+      }
+      const uint8_t* bm = &data[STATUS_ANSWER_FIXED];
+      for (uint32_t k = 0; k < bits && from + k < _file.block_count; k++) {
+        uint32_t b = from + k;
+        bool there = ((bm[k >> 3] >> (k & 7)) & 1) != 0;
+        uint8_t mask = (uint8_t)(1u << (b & 7));
+        if (there) {
+          _present[b >> 3] |= mask;
+        } else {
+          _present[b >> 3] &= (uint8_t)~mask;
+        }
+      }
+      _status_done[range] = 1;
+      if (rstate == RS_COMPLETE) {
+        _st.blocks_present = _st.block_count;
+        setPhase(PH_COMPLETE);
+        _win.open = false;
+      }
+      break;
+    }
+    case OP_DATA: {
+      if (match != &_win.req[_win.count - 1]) {
+        break;   // only the last fragment of a window asks for an answer
+      }
+      _probe_next = false;
+      if (status == ST_BAD_REQUEST) {
+        stop(STOP_PROTOCOL);
+      } else if (status == ST_IO_ERROR) {
+        stop(STOP_REPEATER_IO);
+      } else if (status != ST_OK || len < DATA_ANSWER_LEN) {
+        setPhase(PH_INFO);   // bad state (a reboot, an abort): INFO tells where it stands
+      } else {
+        handleDataAnswer(data, rstate);
+      }
+      _win.open = false;
+      break;
+    }
+    case OP_ABORT:
+      if (status == ST_OK) {
+        stop(STOP_ABORTED);
+      } else {
+        stop(STOP_PROTOCOL);
+      }
+      _win.open = false;
+      break;
+    default:
+      break;
+  }
+  if (_win.open) {
+    // Close early once every request that asked for an answer has one.
+    bool all = _win.next >= _win.count;
+    for (uint8_t i = 0; i < _win.count && all; i++) {
+      if (_win.req[i].answer_len > 0 && !_win.req[i].answered) {
+        all = false;
+      }
+    }
+    if (all) {
+      closeWindow();
+    }
+  }
+  if (!_win.open) {
+    save();
+  }
+  return true;
+}
+
+void OtaSender::handleDataAnswer(const uint8_t* a, uint8_t rstate) {
+  uint32_t block = readU16(&a[3]);
+  uint8_t held = a[5];
+  bool written = a[6] != 0 || held == 0xFF;
+  uint32_t present = readU16(&a[7]);
+  _st.blocks_present = (uint16_t)present;
+  if (block != _cur_block) {
+    memset(_status_done, 0, _status_ranges);
+    setPhase(PH_STATUS);
+    return;
+  }
+  if (written) {
+    setPresent(block);
+    _cur_held = 0;
+    _cur_block = nextMissingBlock(block + 1);
+  } else {
+    _cur_held = held;
+  }
+  if (rstate == RS_COMPLETE) {
+    setPhase(PH_COMPLETE);
+  } else if (present != _present_count) {
+    // The repeater counts differently: ask which blocks it has.
+    memset(_status_done, 0, _status_ranges);
+    setPhase(PH_STATUS);
+  } else if (_present_count >= _file.block_count) {
+    setPhase(PH_INFO);
+  }
+}
+
+void OtaSender::setPresent(uint32_t block) {
+  if (block >= _file.block_count) {
+    return;
+  }
+  uint8_t mask = (uint8_t)(1u << (block & 7));
+  if ((_present[block >> 3] & mask) == 0) {
+    _present[block >> 3] |= mask;
+    _present_count++;
+  }
+}
+
+uint32_t OtaSender::nextMissingBlock(uint32_t from) const {
+  for (uint32_t k = 0; k < _file.block_count; k++) {
+    uint32_t b = (from + k) % _file.block_count;
+    bool there = ((_present[b >> 3] >> (b & 7)) & 1) != 0;
+    if (!there) {
+      return b;
+    }
+  }
+  return _file.block_count;
+}
+
+void OtaSender::afterInfo(const uint8_t* a, uint32_t len) {
+  if (len < INFO_ANSWER_LEN || a[1] != ST_OK) {
+    return;   // malformed: INFO again at the next window
+  }
+  OtaRepeaterInfo& in = _info_seen;
+  in.known = true;
+  in.state = a[2];
+  in.valid = a[3] != 0;
+  in.target_id = readU32(&a[4]);
+  in.fw_version = readU32(&a[8]);
+  memcpy(in.body_hash, &a[12], MOTA_BASE_HASH_LEN);
+  in.body_len = readU32(&a[20]);
+  in.boot_state = a[24];
+  in.minutes_left = a[25];
+  memcpy(in.mid, &a[26], MOTA_MID_LEN);
+  in.present = readU16(&a[30]);
+  in.count = readU16(&a[32]);
+  in.leaves = readU16(&a[34]);
+  in.drops = readU16(&a[36]);
+
+  bool delta = !_file.isFull();
+  if (!in.valid && delta) {
+    stop(STOP_IMAGE_UNREADABLE);
+    return;
+  }
+  bool targets_known = in.valid && in.target_id != 0 && _file.target_id != 0;
+  if (targets_known && in.target_id != _file.target_id) {
+    stop(STOP_WRONG_TARGET);
+    return;
+  }
+  bool same_mid = memcmp(in.mid, _file.mid, MOTA_MID_LEN) == 0;
+  bool ours_complete = same_mid && in.state == RS_COMPLETE;
+  if (delta && !ours_complete && memcmp(in.body_hash, _file.base_hash, MOTA_BASE_HASH_LEN) != 0) {
+    stop(STOP_WRONG_BASE);
+    return;
+  }
+  switch (in.state) {
+    case RS_IDLE:
+    case RS_MANIFEST:
+      setPhase(PH_MANIFEST);
+      break;
+    case RS_LEAVES:
+      if (!same_mid) {
+        stop(STOP_OTHER_STAGED);
+        return;
+      }
+      _leaves_confirmed = 0;
+      setPhase(PH_LEAVES);
+      break;
+    case RS_RECEIVING:
+      if (!same_mid) {
+        stop(STOP_OTHER_STAGED);
+        return;
+      }
+      memset(_status_done, 0, _status_ranges);
+      setPhase(PH_STATUS);
+      break;
+    case RS_COMPLETE:
+      if (!same_mid) {
+        stop(STOP_OTHER_STAGED);
+        return;
+      }
+      _st.blocks_present = _st.block_count;
+      setPhase(PH_COMPLETE);
+      break;
+    case RS_FAILED:
+      stop(STOP_REPEATER_FAILED);
+      break;
+    default:
+      stop(STOP_PROTOCOL);
+      break;
+  }
+}
+
+void OtaSender::closeWindow() {
+  WindowKind kind = _win.kind;
+  _win.open = false;
+  if (kind == WK_REQUESTS) {
+    concludeRequests();
+  } else if (kind == WK_CLI) {
+    concludeCli();
+  }
+  save();
+}
+
+void OtaSender::concludeRequests() {
+  if (!_win.any_answer) {
+    if (_win.op == OP_DATA) {
+      _probe_next = true;   // the next window asks with one fragment, not the whole block
+    }
+    if (_win.op == OP_ABORT) {
+      _abort_tries++;
+      if (_abort_tries >= ABORT_TRIES) {
+        stop(STOP_ABORT_UNANSWERED);
+        return;
+      }
+    }
+    noteQuietWindow();
+    return;
+  }
+  if (_win.op == OP_STATUS && (OtaPhase)_st.phase == PH_STATUS) {
+    bool all = true;
+    for (uint32_t k = 0; k < _status_ranges; k++) {
+      if (!_status_done[k]) {
+        all = false;
+      }
+    }
+    if (!all) {
+      return;   // the missing ranges at the next window
+    }
+    _present_count = 0;
+    for (uint32_t b = 0; b < _file.block_count; b++) {
+      if ((_present[b >> 3] >> (b & 7)) & 1) {
+        _present_count++;
+      }
+    }
+    _st.blocks_present = (uint16_t)_present_count;
+    _cur_block = nextMissingBlock(0);
+    _cur_held = 0;
+    _probe_next = false;
+    if (_present_count >= _file.block_count) {
+      setPhase(PH_INFO);
+    } else {
+      setPhase(PH_DATA);
+    }
+  }
+}
+
+// ---- login --------------------------------------------------------------------------------------
+
+void OtaSender::onLoginResult(bool ok, bool admin) {
+  if (!_have_session || !_win.open || _win.kind != WK_LOGIN) {
+    return;
+  }
+  if (_win.login_step != LS_WAIT_ANSWER || _win.login_answered) {
+    return;
+  }
+  _win.login_answered = true;
+  _win.login_ok = ok;
+  _win.login_admin = admin;
+}
+
+void OtaSender::tickLogin() {
+  uint32_t now = _io.nowMs();
+  if (_win.login_step == LS_SEED_FIRST) {
+    if (!reached(now, _win.next_send_ms)) {
+      return;
+    }
+    // The repeater knows us: seed reverse(P) first, so the login's answer comes back direct.
+    if (!handleSendResult(_io.sendPathSeed())) {
+      _win.open = false;
+      return;
+    }
+    _win.login_step = LS_LOGIN;
+    _win.next_send_ms = now + requestSpacingMs(PATH_PACKET_LEN);
+    return;
+  }
+  if (_win.login_step == LS_LOGIN) {
+    if (!reached(now, _win.next_send_ms)) {
+      return;
+    }
+    if (!_io.routeIs(_st.route)) {
+      stop(STOP_ROUTE_REPLACED);
+      return;
+    }
+    uint32_t ts = 0;
+    if (!handleSendResult(_io.sendAdminLogin(ts))) {
+      _win.open = false;
+      return;
+    }
+    recordTimestamp(ts);
+    _win.login_step = LS_WAIT_ANSWER;
+    _win.deadline_ms = now + answerTimeoutMs(LOGIN_REQUEST_LEN, LOGIN_ANSWER_LEN);
+    if (!_st.logged_in_before) {
+      _win.deadline_ms += FLOOD_ANSWER_EXTRA_MS;
+    }
+    return;
+  }
+  if (_win.login_step == LS_WAIT_ANSWER) {
+    if (_win.login_answered) {
+      if (!_win.login_ok) {
+        stop(STOP_LOGIN_REFUSED);
+        return;
+      }
+      if (!_win.login_admin) {
+        stop(STOP_NOT_ADMIN);
+        return;
+      }
+      noteAnswer();
+      bool first = !_st.logged_in_before;
+      bool replaced = !_io.routeIs(_st.route);
+      _st.logged_in_before = 1;
+      _logged_in = true;
+      if (first || replaced) {
+        // The answer flooded back (or something replaced the route): set P again and seed
+        // reverse(P), after the stack's own PATH reply has gone.
+        _win.login_step = LS_WAIT_SEED;
+        _win.next_send_ms = now + SEED_DELAY_MS;
+        return;
+      }
+      _win.open = false;
+      setPhase(_after_login);
+      return;
+    }
+    if (reached(now, _win.deadline_ms)) {
+      _win.open = false;
+      if (_after_login == PH_INSTALL) {
+        _install_tries++;
+        if (_install_tries >= INSTALL_TRIES) {
+          stop(STOP_INSTALL_UNANSWERED);
+          return;
+        }
+        _next_window_ms = now + INSTALL_GAP_MS;
+        save();
+        return;
+      }
+      noteQuietWindow();
+      save();
+    }
+    return;
+  }
+  if (_win.login_step == LS_WAIT_SEED) {
+    if (!reached(now, _win.next_send_ms)) {
+      return;
+    }
+    if (!_io.routeIs(_st.route)) {
+      if (!_io.setRoute(_st.route) || !_io.routeIs(_st.route)) {
+        stop(STOP_ROUTE_REPLACED);
+        return;
+      }
+    }
+    if (!handleSendResult(_io.sendPathSeed())) {
+      if ((OtaPhase)_st.phase != PH_STOPPED) {
+        _win.open = false;
+        _logged_in = false;
+      }
+      return;
+    }
+    _win.open = false;
+    setPhase(_after_login);
+  }
+}
+
+// ---- install ------------------------------------------------------------------------------------
+
+void OtaSender::sendCliCommand(const char* command) {
+  openWindow(WK_CLI, 0);
+  // A two-character prefix and '|': the repeater echoes it, so the reply can be told apart.
+  _cli_seq = (uint8_t)((_cli_seq + 1) % 10);
+  snprintf(_cli_prefix, sizeof(_cli_prefix), "o%u|", (unsigned)_cli_seq);
+  char text[48];
+  snprintf(text, sizeof(text), "%s%s", _cli_prefix, command);
+  uint32_t ts = 0;
+  SendResult r = _io.sendCli(text, ts);
+  if (!handleSendResult(r)) {
+    _win.open = false;
+    _next_window_ms = _io.nowMs() + INSTALL_GAP_MS;
+    return;
+  }
+  recordTimestamp(ts);
+  uint32_t now = _io.nowMs();
+  _win.deadline_ms = now + answerTimeoutMs(CLI_REQUEST_LEN, CLI_ANSWER_LEN) + CLI_EXTRA_MS;
+  _next_window_ms = now + INSTALL_GAP_MS;
+  _cli_reply[0] = 0;
+}
+
+bool OtaSender::onCliReply(const char* text) {
+  if (!_have_session || !_win.open || _win.kind != WK_CLI || text == NULL) {
+    return false;
+  }
+  size_t plen = strlen(_cli_prefix);
+  if (plen == 0 || strncmp(text, _cli_prefix, plen) != 0) {
+    return false;
+  }
+  snprintf(_cli_reply, sizeof(_cli_reply), "%s", text + plen);
+  _win.cli_answered = true;
+  noteAnswer();
+  closeWindow();
+  return true;
+}
+
+void OtaSender::concludeCli() {
+  // The install step reads the outcome (_win.cli_answered and _cli_reply) on its next tick.
+}
+
+void OtaSender::startInstallLogin(InstallStep next) {
+  // Log in again before the next step: on ESP32 an admin login within 30 minutes keeps the new
+  // image, and the login seeds the route back after the repeater's restart.
+  _st.install_step = INS_LOGIN;
+  _st.install_next = next;
+  _install_tries = 0;
+  _next_window_ms = _io.nowMs();
+  beginLogin(PH_INSTALL);
+}
+
+void OtaSender::tickInstall() {
+  uint32_t now = _io.nowMs();
+  InstallStep step = (InstallStep)_st.install_step;
+  if (step == INS_LOGIN) {
+    // The login is done (the phase is PH_INSTALL again): the step after it.
+    _st.install_step = _st.install_next;
+    _install_tries = 0;
+    save();
+    return;
+  }
+  if (step == INS_SEND || step == INS_SEND_VER) {
+    if (!windowDue() || !checkClockAndRoute()) {
+      return;
+    }
+    if (step == INS_SEND) {
+      sendCliCommand("ota install");
+      _st.install_sends++;
+      _st.install_step = INS_WAIT_REPLY;
+    } else {
+      sendCliCommand("ver");
+      _install_tries++;
+      _st.install_step = INS_WAIT_VER;
+    }
+    save();
+    return;
+  }
+  if (_win.open) {
+    return;   // waiting for the reply
+  }
+  if (step == INS_WAIT_REPLY) {
+    if (_win.cli_answered) {
+      _win.cli_answered = false;
+      if (startsWith(_cli_reply, "OK") || startsWith(_cli_reply, "Err - already installing")) {
+        _st.install_ok_seen = 1;
+        _st.install_step = INS_WAIT_REBOOT;
+        _st.install_next = INS_SEND_VER;
+        _install_wait_until_ms = now + INSTALL_REBOOT_WAIT_MS;
+        save();
+        return;
+      }
+      if (strstr(_cli_reply, "nothing complete staged") != NULL) {
+        // An earlier install ran and its answer was lost: log in (keeping the image on ESP32),
+        // then see what the repeater runs.
+        startInstallLogin(INS_SEND_VER);
+        return;
+      }
+      stop(STOP_INSTALL_REFUSED);
+      return;
+    }
+    // No answer. The repeater restarts right after it answers, so a lost answer usually means it
+    // installed: wait, log in again, and send `ota install` again; after the last try, `ver`.
+    _st.install_step = INS_WAIT_REBOOT;
+    if (_st.install_sends >= INSTALL_TRIES) {
+      _st.install_next = INS_SEND_VER;
+    } else {
+      _st.install_next = INS_SEND;
+    }
+    _install_wait_until_ms = now + INSTALL_REBOOT_WAIT_MS;
+    save();
+    return;
+  }
+  if (step == INS_WAIT_REBOOT) {
+    if (reached(now, _install_wait_until_ms)) {
+      startInstallLogin((InstallStep)_st.install_next);
+    }
+    return;
+  }
+  if (step == INS_WAIT_VER) {
+    if (_win.cli_answered) {
+      _win.cli_answered = false;
+      snprintf(_st.installed_version, VERSION_TEXT_LEN, "%s", _cli_reply);
+      _st.install_step = INS_NONE;
+      setPhase(PH_INSTALLED);
+      return;
+    }
+    if (_install_tries >= INSTALL_TRIES) {
+      stop(STOP_INSTALL_UNANSWERED);
+      return;
+    }
+    _st.install_step = INS_SEND_VER;
+    save();
+  }
+}
+
+// ---- the loop -----------------------------------------------------------------------------------
+
+void OtaSender::tick() {
+  if (!_have_session || _paused) {
+    return;
+  }
+  OtaPhase p = (OtaPhase)_st.phase;
+  if (p == PH_NONE || p == PH_STOPPED || p == PH_COMPLETE || p == PH_INSTALLED) {
+    return;
+  }
+  uint32_t now = _io.nowMs();
+
+  if (_win.open) {
+    if (_win.kind == WK_LOGIN) {
+      tickLogin();
+      return;
+    }
+    if (_win.kind == WK_REQUESTS) {
+      sendDue();
+      if (_win.open && _win.next >= _win.count && reached(now, _win.deadline_ms)) {
+        closeWindow();
+      }
+      return;
+    }
+    if (_win.kind == WK_CLI) {
+      if (reached(now, _win.deadline_ms)) {
+        closeWindow();
+      }
+      return;
+    }
+    return;
+  }
+
+  // No answer at all for 24 hours.
+  uint32_t now_unix = _io.unixNow();
+  bool no_answer_day = now_unix > _st.last_answer_unix + NO_ANSWER_LIMIT_S;
+  if (_st.last_answer_unix != 0 && now_unix >= CLOCK_SET_MIN_UNIX && no_answer_day) {
+    stop(STOP_NO_ANSWER_24H);
+    return;
+  }
+
+  if (p == PH_QUIET_WAIT) {
+    if (now_unix >= _st.quiet_until_unix) {
+      setPhase(PH_ROUTE);
+    }
+    return;
+  }
+  if (p == PH_ROUTE) {
+    OtaRoute fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    FreshRoute r = _io.freshRoute(fresh);
+    if (r == ROUTE_PENDING) {
+      return;
+    }
+    if (r == ROUTE_READY && routeValid(fresh)) {
+      _st.route = fresh;
+    }
+    _next_window_ms = now;
+    beginLogin(PH_INFO);
+    return;
+  }
+  if (p == PH_INSTALL) {
+    tickInstall();
+    return;
+  }
+  if (p == PH_LOGIN && _after_login == PH_INSTALL) {
+    // Logins of the install aren't held to the budget, only to the install gap.
+    if (!windowDue() || !checkClockAndRoute()) {
+      return;
+    }
+    planWindowForPhase();
+    _next_window_ms = now + INSTALL_GAP_MS;
+    return;
+  }
+  if (!windowDue()) {
+    return;
+  }
+  if (!checkClockAndRoute()) {
+    return;
+  }
+  planWindowForPhase();
+}
+
+}  // namespace pces_ota

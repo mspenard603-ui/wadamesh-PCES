@@ -150,6 +150,13 @@ public:
   virtual void onBinaryReply(const ContactInfo& contact, const uint8_t* data, size_t len) {
     (void)contact; (void)data; (void)len;
   }
+  /** A RESPONSE from a contact, before any other matching: the firmware-update session takes
+   *  the answers to its own requests (tag = the request's timestamp; data after the tag).
+   *  Returns true when it took it. Default: not taken. */
+  virtual bool onOtaAnswer(const ContactInfo& contact, uint32_t tag, const uint8_t* data, size_t len) {
+    (void)contact; (void)tag; (void)data; (void)len;
+    return false;
+  }
   /** Admin-login finished. `success=true` means the repeater accepted the
    *  password and added us to its ACL; `perms` is the granted permission
    *  bitmask (e.g. PERM_ACL_ADMIN | PERM_ACL_GUEST). On `success=false` the

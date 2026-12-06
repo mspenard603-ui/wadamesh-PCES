@@ -257,6 +257,87 @@ servers are fixed stations, so only this device's movement counts. It needs a GP
   - `web/scripts/pces-auto.wada`: the automatic ask on a server's advert.
 - **Device:** `pio run -e LilyGo_TDeck_companion_radio_touch`. Not yet tested against a real station.
 
+## Firmware update: send a `.mota` to a PCES repeater
+
+The **Firmware** tile (T-Deck and other boards with an SD card) sends a firmware update to one PCES
+repeater over the mesh, with no server and no Internet. It implements PCES-Firmware's sender spec,
+`docs/pces/ota-sender.md`; the repeater's side is `docs/pces/ota.md`.
+
+- **The file.** Put `.mota` files in `/OTA` on the SD card: from a release's `deltas/` folder, or
+  made with `tools/mota/make_delta.py`. Choosing one checks the whole file before anything else:
+  - the sizes and trailer;
+  - sha2-256;
+  - every block against its leaf, and the leaves against the merkle root;
+  - no `FFFFFFFF` leaf, and the approval field;
+  - the codec against the flags;
+  - a full image's hash, and the signature when there is one.
+
+  The file is read from the card block by block, so it may be larger than RAM.
+- **The repeater, route and password.**
+  - Route P is the repeater contact's stored route. **Ask PCES for a route** opens the PCES page
+    for it; a route PCES installs is measured both ways. A route can also be typed in hex hops
+    (`5F,A2`).
+  - With no route stored, nothing can be sent.
+  - The admin password is the one the Repeater admin app remembers, or typed in.
+- **Start.** Nothing is sent before **Start**. Then:
+  1. An admin login goes direct along P. On a first login the repeater's answer floods once; the
+     PATH packet seeding reverse(P) follows 5 s later. When the repeater knows us, the PATH goes
+     first.
+  2. INFO.
+  3. MANIFEST, LEAVES, STATUS, then one block per window. A window with no answer is followed by a
+     single probe fragment, not the whole block again.
+- **Never a flood.** Every request, login, PATH and CLI command checks for a stored route before
+  anything is built. With none, nothing is sent and the session stops. A send the stack reports
+  as a flood stops it at once. The stored route is checked before every window and set back to P
+  if anything replaced it.
+- **Pacing.**
+  - Windows per hour: 6 by default, settable to any divisor of 60.
+  - Requests in a window are spaced `min(relays + 1, 3) x (airtime + 5 x airtime x 0.3) x 2`.
+  - Answer timeouts follow the spec.
+  - From 2 s before a window until its answer, this device's own adverts, signal probe, polls,
+    room keep-alives and DM retries wait. ACKs, and messages and app commands the user sends, are
+    not held.
+- **Stop rules.**
+  - Three windows in a row with no answer: rest 30 minutes, then log in again. A route PCES has
+    installed since is used.
+  - No answer for 24 hours: stop.
+  - INFO stops the session on a wrong target, a wrong base image, another firmware staged, or a
+    failed staging.
+- **Timestamps.** Each request carries the clock (MeshCore's unique time), so the clock must be
+  set; a clock before 2025 stops the session. The newest timestamp sent to the repeater is saved.
+  After a restart, a window waits until the clock is past it, so the repeater's replay check never
+  drops a request.
+- **Across restarts.** The session is saved in NVS (`ota_s`): repeater, file name, mid, route,
+  last timestamp, budget and phase. After a restart it comes back **paused**. **Resume** checks the
+  file again, logs in, and asks INFO, which says where the transfer stands.
+- **Install.** It is never automatic. When every block is staged, **Install vX.Y.Z...** shows the
+  version and asks to confirm, then sends `ota install`.
+  - On `OK`: it waits 2 minutes, logs in again (on ESP32 this keeps the new image), and sends
+    `ver`.
+  - On no answer: it waits, logs in, and sends `ota install` again.
+  - On `Err - nothing complete staged`: an earlier install ran; it logs in and sends `ver`.
+- **Abort.** **Abort on the repeater** sends ABORT after a confirmation.
+- **While a session runs, other logins to that repeater from this device are refused.** This
+  covers the Repeater admin app, PCES, Ping and Telemetry: a guest login would take the session's
+  admin rights, and a flooded one resets the repeater's route back to us.
+
+Code: `src/helpers/PcesOtaMota.{h,cpp}` (file checks), `src/helpers/PcesOtaSender.{h,cpp}` (the
+session, plain C++), `src/ui-touch/PcesOtaApp.h` (the screen and the device side), and the
+`uiOta*` helpers in `src/MyMesh.h`.
+
+Host test against the real receiver (`PcesOta` from a PCES-Firmware checkout; the command is in the
+file's header): `test/test_pces_ota_sender.cpp`. It covers:
+- the file checks and the streaming merkle root;
+- the pacing formulas;
+- a clean transfer, staged byte for byte;
+- the probe;
+- the stop rules, and the quiet spell and 24-hour stop;
+- install with and without a lost answer;
+- the transmission hold;
+- lossy runs (5 to 50 % lost each way) with a repeater reboot and a sender restart in the middle.
+
+Not yet on air: the first run is against a bench repeater over one relay.
+
 ## Not done in this proof of concept
 
 - No automatic test-send over the new route (it stays "unverified"); **Trace route** is the manual test.

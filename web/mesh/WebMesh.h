@@ -28,6 +28,10 @@
 #include "NodePrefs.h"
 #include "DataStore.h"
 #include "RegionRegistry.h"
+
+// The firmware-update hold of src/MyMesh.h. The simulator has no SD card, so no firmware updates:
+// it stays false (WebMesh.cpp).
+extern volatile bool g_pces_ota_tx_hold;
 #include <target.h>
 #include "MeshBackend.h"
 

@@ -456,6 +456,12 @@ void pcesBegin(uint8_t run, ContactInfo* srv, uint8_t next) {
 // (Re)send the guest login for the run in progress.
 void pcesSendLogin() {
   ContactInfo* srv = the_mesh.lookupContactByPubKey(s_pces->req_server, PUB_KEY_SIZE);
+  if (srv && pcesOtaGuardsRepeater(srv->id.pub_key)) {
+    // A guest login would take the admin rights a firmware update to it is running on.
+    if (s_pces->run != PRUN_AUTO) pcesLog(SET_TONE_WARN, "%s", TR("Not sent: a firmware update to this node is running."));
+    pcesEndRun();
+    return;
+  }
   // Blank = PCES-only guest at a station. Keeps the stored route: the admin app's login
   // wipes it first, which would throw away a route PCES itself installed to the server.
   const int r = srv ? the_mesh.uiSendGuestLoginKeepPath(*srv) : MSG_SEND_FAILED;
@@ -899,6 +905,12 @@ void pcesSeedSend() {
 }
 void pcesSeedLogin() {
   ContactInfo* t = the_mesh.lookupContactByPubKey(s_pces->seed_pub, PUB_KEY_SIZE);
+  if (t && pcesOtaGuardsRepeater(t->id.pub_key)) {
+    // The update session seeds its own route back; a guest login would take its admin rights.
+    s_pces->seed_step = 0;
+    if (s_pces->seed_log) pcesLog(SET_TONE_INFO, "%s", TR("Return path not seeded here: the firmware update seeds it."));
+    return;
+  }
   const int r = t ? the_mesh.uiSendGuestLoginKeepPath(*t) : MSG_SEND_FAILED;
   if (r != MSG_SEND_SENT_FLOOD && r != MSG_SEND_SENT_DIRECT) {
     s_pces->seed_step = 0;

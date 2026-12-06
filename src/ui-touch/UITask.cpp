@@ -24498,7 +24498,11 @@ static bool raOverlayAboveClose();   // closes a popup opened over the app (defi
 #include "RepeaterAdminApp.h"
 // PCES route screen (Commsol path service): same translation-unit arrangement.
 static void contactsListMarkStale();   // defined with the contacts list below
+static bool pcesOtaGuardsRepeater(const uint8_t* pub);   // PcesOtaApp.h, below
 #include "PcesApp.h"
+// Firmware update app (send a PCES .mota to a repeater): same arrangement, after PCES (it uses
+// PCES's route helpers and opens the PCES page for a route).
+#include "PcesOtaApp.h"
 
 // Toggle a contact's favorite state. Persists in NVS via TouchPrefsStore (the
 // star marker + favorites filter) AND mirrors into the firmware contact
@@ -62056,6 +62060,7 @@ enum AppDrawerAction {
   APPACT_DISCOVER, APPACT_STORE,
   APPACT_USB_FILES,
   APPACT_PCES,            // PCES best-path test (PcesApp.h)
+  APPACT_PCES_OTA,        // firmware update of a PCES repeater over the mesh (PcesOtaApp.h)
   APPACT_LUA_BASE = 100,   // APPACT_LUA_BASE + i = installed Lua app s_lua_inst[i]
 };
 // The drawer's built-in tiles, which are also what an App widget on Home can open.
@@ -62070,6 +62075,9 @@ static const AppTileDef k_app_tiles[] = {
   { UI_ICON_MAP_PIN,            "Map",       APPACT_MAP,       HUE_PLACE },
   { UI_ICON_RADIO,              "Advertise", APPACT_ADVERT,    HUE_RADIO },
   { UI_ICON_ROUTE,              "PCES",      APPACT_PCES,      HUE_RADIO },   // Commsol path service: best-path test
+#if CAP_SD && defined(ESP32)
+  { UI_ICON_ARROW_UP,           "Firmware",  APPACT_PCES_OTA,  HUE_RADIO },   // send a .mota to a PCES repeater
+#endif
 #if CAP_RADIO_TOOLS
   { UI_ICON_SIGNAL,             "Signal",    APPACT_SIGNAL,    HUE_RADIO },
   { UI_ICON_RADAR,              "Discover",  APPACT_DISCOVER,  HUE_RADIO },   // active node-discovery sweep
@@ -62475,6 +62483,9 @@ static void appLaunch(int act, lv_event_t* e) {
 #endif
     case APPACT_ADVERT:    openAdvertModalCb(e);  return;
     case APPACT_PCES:      openPcesTool();       return;
+#if CAP_SD && defined(ESP32)
+    case APPACT_PCES_OTA:  openPcesOta();        return;
+#endif
     case APPACT_POWER:     openPowerMenu();      return;
 #if CAP_LUA_APPS
     case APPACT_STORE:     openLuaStorePage();   return;
@@ -74958,6 +74969,10 @@ void UITask::onThreadsChanged() {
 #endif
 }
 
+bool UITask::onOtaAnswer(const ContactInfo& contact, uint32_t tag, const uint8_t* data, size_t len) {
+  return pcesOtaOnAnswer(contact, tag, data, len);   // a firmware-update answer (PcesOtaApp.h)
+}
+
 void UITask::onBinaryReply(const ContactInfo& contact, const uint8_t* data, size_t len) {
   if (pcesOnBinaryReply(contact, data, len)) return;   // a PCES answer (PcesApp.h)
   raOnBinaryReply(contact, data, len);   // otherwise only the repeater admin app sends these
@@ -75848,6 +75863,7 @@ void UITask::onServerClock(const ContactInfo& contact, uint32_t server_epoch) {
 }
 
 void UITask::onAdminLoginResult(const ContactInfo& contact, bool success, uint8_t perms) {
+  if (pcesOtaOnLoginResult(contact, success, perms)) return;  // a firmware-update session's admin login
   if (pcesOnLoginResult(contact, success, perms)) return;  // the PCES screen's guest login
   if (raOnLoginResult(contact, success, perms)) return;   // the repeater admin app's login
   // Which pending attempt, if any, is this the reply to? Disarming the watchdog
@@ -75939,6 +75955,7 @@ void UITask::onAdminLoginResult(const ContactInfo& contact, bool success, uint8_
 }
 
 void UITask::onAdminCommandReply(const ContactInfo& contact, const char* text) {
+  if (pcesOtaOnCliReply(contact, text)) return;   // `ota install` / `ver` of a firmware update
   // Only append if the reply is from the contact we're currently logged
   // into. Replies from a different repeater would be confusing — the
   // companion-serial side handles those separately via queueMessage.
@@ -87438,7 +87455,7 @@ void UITask::loop() {
   {
     // s_sig_probe_at is file-scope (promoted for tsNextWakeForcingDueMs); no re-init here.
     (void)0;  // placeholder — variable declared at file scope above
-    if ((long)(now - s_sig_probe_at) >= 0) {
+    if ((long)(now - s_sig_probe_at) >= 0 && !g_pces_ota_tx_hold) {   // held in a firmware-update window
       if (touchPrefsGetSigProbeEnabled()) {
         const uint32_t poll_ms = (uint32_t)touchPrefsGetSigPollMins() * 60000UL;  // minutes -> ms
         s_sig_probe_at = now + poll_ms;
@@ -87462,7 +87479,7 @@ void UITask::loop() {
   {
     static uint32_t s_room_relogin_ms = 0;
     if (g_lv.dm.detail_open && g_lv.task && g_lv.task->hasActiveThread() &&
-        !g_lv.task->activeThreadIsChannel() &&
+        !g_lv.task->activeThreadIsChannel() && !g_pces_ota_tx_hold &&
         (uint32_t)(now - s_room_relogin_ms) >= 60000UL) {
       uint8_t rpub[32];
       if (g_lv.task->getThreadContactPub(g_lv.task->activeThreadIdx(), rpub) &&
@@ -87492,7 +87509,7 @@ void UITask::loop() {
     if (!s_boot_adv_done) {
       if (!touchPrefsGetBootAdvert())      s_boot_adv_done = true;              // disabled — never fire this session
       else if (!s_boot_adv_at)             s_boot_adv_at   = (uint32_t)now + 6000u;   // arm ~6s after first loop
-      else if ((int32_t)((uint32_t)now - s_boot_adv_at) >= 0) {
+      else if ((int32_t)((uint32_t)now - s_boot_adv_at) >= 0 && !g_pces_ota_tx_hold) {
         the_mesh.sendAdvert(true);         // flood: reaches peers across repeaters (region-scoped like #68)
         s_boot_adv_done = true;
       }
@@ -87502,7 +87519,7 @@ void UITask::loop() {
     const uint16_t fh = touchPrefsGetFloodAdvHrs();
     if (fh) {
       if (!s_next_flood_adv) s_next_flood_adv = (uint32_t)now + (uint32_t)fh * 3600000UL;
-      else if ((int32_t)((uint32_t)now - s_next_flood_adv) >= 0) {
+      else if ((int32_t)((uint32_t)now - s_next_flood_adv) >= 0 && !g_pces_ota_tx_hold) {
         the_mesh.sendAdvert(true);   // flood: relayed across the mesh (region-scoped like #68)
         s_next_flood_adv = (uint32_t)now + (uint32_t)fh * 3600000UL;
       }
@@ -87510,7 +87527,7 @@ void UITask::loop() {
     const uint16_t lm = touchPrefsGetLocalAdvMin();
     if (lm) {
       if (!s_next_local_adv) s_next_local_adv = (uint32_t)now + (uint32_t)lm * 60000UL;
-      else if ((int32_t)((uint32_t)now - s_next_local_adv) >= 0) {
+      else if ((int32_t)((uint32_t)now - s_next_local_adv) >= 0 && !g_pces_ota_tx_hold) {
         the_mesh.sendAdvert(false);  // zero-hop: only neighbours hear it
         s_next_local_adv = (uint32_t)now + (uint32_t)lm * 60000UL;
       }

@@ -8,6 +8,8 @@
 #include <helpers/TxtDataHelpers.h>
 #include "helpers/esp32/TouchPrefsStore.h"
 #include "helpers/UiRequestSlot.h"
+
+volatile bool g_pces_ota_tx_hold = false;   // see WebMesh.h
 #include <ArduinoJson.h>
 #include <math.h>
 

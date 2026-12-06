@@ -5,6 +5,12 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/MeshTouchTxTrace.h>
 #include "helpers/UiRequestSlot.h"
+#include "helpers/PcesOtaSender.h"
+
+// True from shortly before a firmware-update window until its answer is in (PcesOtaApp.h sets
+// it): this device's own periodic transmissions (adverts, probes, polls, keep-alives, retries)
+// wait, so they don't collide with the window.
+extern volatile bool g_pces_ota_tx_hold;
 #include "AbstractUITask.h"
 
 // Node-discovery control packet (standard MeshCore — matches examples/simple_repeater
@@ -523,6 +529,11 @@ public:
    *  repeater could drop them and Ping end in "No reply" where Admin, at 1 byte,
    *  logs in (#780). */
   int sendLoginForUI(ContactInfo& recipient, const char* password, uint32_t& est) {
+    if (uiOtaProtected(recipient.id.pub_key)) {
+      // A firmware update to this node is running: another login (a guest one, or one that
+      // floods and resets the node's route back to us) would break it. Its own login is direct.
+      return MSG_SEND_FAILED;
+    }
     const uint8_t previous_hash_override = _flood_path_hash_size_override;
     _flood_path_hash_size_override = UI_LOGIN_FLOOD_HASH_SIZE;
     int r = sendLogin(recipient, password, est);
@@ -650,7 +661,8 @@ public:
   bool hasUIPingPending() const { return _ui_pending_status != 0; }
   /** True while any single-flight UI request or its prerequisite login is active. */
   bool hasUIRequestPending() const {
-    return _ui_pending_status != 0 || _ui_login_then != 0;
+    // A firmware-update window counts as busy: the pollers that wait on this wait for it too.
+    return _ui_pending_status != 0 || _ui_login_then != 0 || g_pces_ota_tx_hold;
   }
 
   /** Register an expected ACK hash that came out of a touch-UI sendMessage
@@ -1355,6 +1367,145 @@ public:
     return true;
   }
 
+  // ---- PCES firmware updates (PcesOtaApp.h) ----------------------------------------------
+  // Every send of a firmware-update session goes direct along the contact's stored route. Each
+  // helper below checks that a route is stored BEFORE it builds anything: with none, the stack
+  // would flood, so they send nothing and answer SEND_NO_ROUTE. A send the stack reports as a
+  // flood anyway is passed back as SEND_FLOOD, and the session stops.
+
+  /** While a firmware-update session runs, the touch UI's other logins to its repeater are
+   *  refused (sendLoginForUI): a guest login would take the session's admin rights, and a
+   *  flooded one resets the repeater's route back to us. */
+  void uiOtaProtect(const uint8_t pub_key[PUB_KEY_SIZE], bool on) {
+    _ota_protect_on = on;
+    if (on) {
+      memcpy(_ota_protect, pub_key, sizeof(_ota_protect));
+    }
+  }
+  bool uiOtaProtected(const uint8_t pub_key[PUB_KEY_SIZE]) const {
+    return _ota_protect_on && memcmp(_ota_protect, pub_key, sizeof(_ota_protect)) == 0;
+  }
+
+  /** Does the contact have a stored (direct) route? */
+  bool uiOtaHasRoute(const ContactInfo& c) const {
+    if (c.out_path_len == OUT_PATH_UNKNOWN) {
+      return false;
+    }
+    return mesh::Packet::isValidPathLen(c.out_path_len);
+  }
+
+  /** The contact's stored route, unpacked. False if there is none. */
+  bool uiOtaGetRoute(const uint8_t pub_key[PUB_KEY_SIZE], pces_ota::OtaRoute& r) {
+    ContactInfo* c = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    if (!c || !uiOtaHasRoute(*c)) {
+      return false;
+    }
+    memset(&r, 0, sizeof(r));
+    r.hops = c->out_path_len & 63;
+    r.hash_size = (uint8_t)((c->out_path_len >> 6) + 1);
+    memcpy(r.path, c->out_path, (size_t)r.hops * r.hash_size);
+    return true;
+  }
+
+  /** Install route r for the contact (nothing is written when it is already the route). Not
+   *  pinned here: a pin is PCES's mark of a route it measured (its badge shows the score), and
+   *  the session sets its route back before every window anyway. */
+  bool uiOtaSetRoute(const uint8_t pub_key[PUB_KEY_SIZE], const pces_ota::OtaRoute& r) {
+    pces_ota::OtaRoute now;
+    if (uiOtaGetRoute(pub_key, now) && pces_ota::routeEqual(now, r)) {
+      return true;
+    }
+    return uiSetContactPath(pub_key, r.path, r.hops, r.hash_size);
+  }
+
+  /** The LoRa time on air of a packet of len bytes, from the radio's own settings. */
+  uint32_t uiAirtimeMs(uint32_t len) {
+    return _radio->getEstAirtimeFor((int)len);
+  }
+
+  /** The real-time clock, in seconds. */
+  uint32_t uiUnixNow() {
+    return getRTCClock()->getCurrentTime();
+  }
+
+  /** A binary request for the firmware-update session: never the UI's single request slot,
+   *  so the session matches its own answers (onContactResponse asks the UI first). */
+  pces_ota::SendResult uiOtaSendRequest(const uint8_t pub_key[PUB_KEY_SIZE], const uint8_t* data,
+                                        uint8_t len, uint32_t& tag) {
+    ContactInfo* c = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    if (!c || !data || len == 0) {
+      return pces_ota::SEND_FAILED;
+    }
+    if (!uiOtaHasRoute(*c)) {
+      return pces_ota::SEND_NO_ROUTE;
+    }
+    uint32_t est = 0;
+    int r = sendRequest(*c, data, len, tag, est);
+    return uiOtaResult(r);
+  }
+
+  /** An admin login sent direct (never the reset-and-flood of uiSendAdminLogin). The result
+   *  comes back through onContactResponse's login branch and AbstractUITask::onAdminLoginResult.
+   *  ts receives a timestamp at least as new as the login's (for the replay bookkeeping). */
+  pces_ota::SendResult uiOtaSendAdminLogin(const uint8_t pub_key[PUB_KEY_SIZE], const char* password,
+                                           uint32_t& ts) {
+    ContactInfo* c = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    if (!c) {
+      return pces_ota::SEND_FAILED;
+    }
+    if (!uiOtaHasRoute(*c)) {
+      return pces_ota::SEND_NO_ROUTE;
+    }
+    uint32_t est = 0;
+    int r = sendLogin(*c, password ? password : "", est);
+    pces_ota::SendResult res = uiOtaResult(r);
+    if (res == pces_ota::SEND_DIRECT) {
+      memcpy(&pending_login, c->id.pub_key, 4);
+    }
+    ts = getRTCClock()->getCurrentTimeUnique();
+    return res;
+  }
+
+  /** A PATH packet with the reverse of the stored route, sent direct along it. */
+  pces_ota::SendResult uiOtaSendPathSeed(const uint8_t pub_key[PUB_KEY_SIZE]) {
+    ContactInfo* c = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    if (!c) {
+      return pces_ota::SEND_FAILED;
+    }
+    if (!uiOtaHasRoute(*c)) {
+      return pces_ota::SEND_NO_ROUTE;
+    }
+    if (!uiSeedReturnPath(pub_key)) {
+      return pces_ota::SEND_FAILED;
+    }
+    return pces_ota::SEND_DIRECT;
+  }
+
+  /** A CLI command sent direct. The reply comes back through onAdminCommandReply. */
+  pces_ota::SendResult uiOtaSendCli(const uint8_t pub_key[PUB_KEY_SIZE], const char* text, uint32_t& ts) {
+    ContactInfo* c = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    if (!c || !text || !text[0]) {
+      return pces_ota::SEND_FAILED;
+    }
+    if (!uiOtaHasRoute(*c)) {
+      return pces_ota::SEND_NO_ROUTE;
+    }
+    uint32_t est = 0;
+    ts = getRTCClock()->getCurrentTimeUnique();
+    int r = sendCommandData(*c, ts, 0, TXT_TYPE_CLI_DATA, text, est);
+    return uiOtaResult(r);
+  }
+
+  static pces_ota::SendResult uiOtaResult(int msg_send_result) {
+    if (msg_send_result == MSG_SEND_SENT_DIRECT) {
+      return pces_ota::SEND_DIRECT;
+    }
+    if (msg_send_result == MSG_SEND_SENT_FLOOD) {
+      return pces_ota::SEND_FLOOD;
+    }
+    return pces_ota::SEND_FAILED;
+  }
+
   /** The advert "feature 1" word a node last announced (ADV_FEAT1_MASK), or 0.
    *  MeshCore parses and then drops it; Commsol uses it as a service marker
    *  (0xC5xx = a Commsol node, bit 1 = answers PCES, bit 0 = room slash commands).
@@ -1835,6 +1986,8 @@ private:
   uint32_t _pinned[kPinnedMax] = {0};   // uiPinRoute: 4-byte key prefixes, 0 = free
   uint32_t _pinned_fp[kPinnedMax] = {0};   // the pinned route's fingerprint
   uint8_t  _pinned_metric[kPinnedMax] = {0};   // its PCES score, for the contact badge
+  uint8_t _ota_protect[4] = { 0, 0, 0, 0 };   // uiOtaProtect
+  bool _ota_protect_on = false;
   // uiDiscoverPath: the contact asked, its route before, and what came back.
   bool     _pd_armed = false, _pd_done = false;
   uint8_t  _pd_pub[PUB_KEY_SIZE] = {0};

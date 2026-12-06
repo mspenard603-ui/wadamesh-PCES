@@ -2283,6 +2283,7 @@ void MyMesh::companionRetryObserveRaw(const uint8_t raw[], int len) {
 
 void MyMesh::companionRetryService() {
   if (_active_companion_retries == 0) return;
+  if (g_pces_ota_tx_hold) return;   // a firmware-update window: retries wait for its answer
 
   const uint32_t now = _ms->getMillis();
   const uint32_t missing_grace = 1000UL
@@ -3664,6 +3665,12 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
   if (!data || len < 4) return;
   uint32_t tag;
   memcpy(&tag, data, 4);
+
+#ifdef DISPLAY_CLASS
+  // A firmware-update session matches the answers to its own requests by tag, several at a time
+  // (a window), so it goes before the UI's single request slot.
+  if (_ui && len > 4 && _ui->onOtaAnswer(contact, tag, &data[4], (size_t)(len - 4))) return;
+#endif
 
   /* Touch-UI ping match: when the touch UI fired a status request via
    * sendStatusPingForUI, deliver the reply payload to it. Done before the
@@ -6560,6 +6567,8 @@ void MyMesh::checkSerialInterface() {
   }
 }
 
+volatile bool g_pces_ota_tx_hold = false;
+
 void MyMesh::loop() {
   BaseChatMesh::loop();
   companionRetryService();
@@ -6574,7 +6583,8 @@ void MyMesh::loop() {
   // (issue #89). Upstream left this call commented out ("deprecate the
   // Connections stuff"); the on-device room UI needs it. Cheap: scans 16 slots,
   // transmits only when a connection is armed and due (see the room login branch).
-  checkConnections();
+  // Held during a firmware-update window: a keep-alive due then goes at the next loop after it.
+  if (!g_pces_ota_tx_hold) checkConnections();
 #ifdef DISPLAY_CLASS
   uiRequestTick();   // direct-first UI requests: login fallback + delayed REQ (#683)
 #endif
