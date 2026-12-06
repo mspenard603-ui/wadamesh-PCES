@@ -336,6 +336,11 @@ file's header): `test/test_pces_ota_sender.cpp`. It covers:
 - the transmission hold;
 - lossy runs (5 to 50 % lost each way) with a repeater reboot and a sender restart in the middle.
 
+`test/gen_pces_mota_files.py` makes `.mota` files with PCES-Firmware's own `motalib` and
+`make_delta`: a real detools delta, full images (signed, an exact block multiple, one block, 256-byte
+blocks) and tampered copies. Given that directory, the host test checks every file and sends each
+valid one through the simulated repeater.
+
 Not yet on air: the first run is against a bench repeater over one relay.
 
 ## Not done in this proof of concept

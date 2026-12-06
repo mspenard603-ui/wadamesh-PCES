@@ -13,6 +13,12 @@
 //     $PCES/src/helpers/ota/MotaContainer.cpp $PCES/src/Utils.cpp /tmp/ed_*.o -o /tmp/test_pces_ota_sender
 //   /tmp/test_pces_ota_sender
 //
+// To also check .mota files made by PCES-Firmware's own tools (a real detools delta, full images,
+// signed, and tampered copies), make them and pass the directory:
+//
+//   PCES=../pces-fw python3 test/gen_pces_mota_files.py /tmp/motas
+//   /tmp/test_pces_ota_sender /tmp/motas
+//
 // The radio is simulated: requests and answers can be lost or delayed, the repeater checks the
 // replay timestamp and answers only along a route it has stored, and either side can restart in
 // the middle. The staged container must come out byte for byte the same as the .mota.
@@ -147,37 +153,34 @@ static MotaCheckResult check(const std::vector<uint8_t>& bytes, MotaInfo& info) 
 // ---- a staging store that keeps only what reached "flash" across a reboot -------------------------
 
 class FlashLikeStore : public mesh::ota::OtaStore {
-  static const uint32_t CAP = 64 * 1024;
+  static const uint32_t CAP = 256 * 1024;
   static const uint32_t TRAILER = 5;
-  uint8_t _ram[CAP];
-  uint8_t _flash[CAP];
+  std::vector<uint8_t> _ram;
+  std::vector<uint8_t> _flash;
   uint32_t _total;
 public:
-  FlashLikeStore() : _total(0) {
-    memset(_ram, 0, CAP);
-    memset(_flash, 0, CAP);
-  }
+  FlashLikeStore() : _ram(CAP, 0), _flash(CAP, 0), _total(0) {}
   bool begin(uint32_t total_size) override {
     if (total_size > CAP) {
       return false;
     }
     _total = total_size;
-    memset(_ram, 0xFF, total_size);
-    memset(_flash, 0xFF, total_size);
+    memset(_ram.data(), 0xFF, total_size);
+    memset(_flash.data(), 0xFF, total_size);
     return true;
   }
   bool write(uint32_t off, const uint8_t* d, uint32_t len) override {
     if ((uint64_t)off + len > _total) {
       return false;
     }
-    memcpy(_ram + off, d, len);
+    memcpy(&_ram[off], d, len);
     return true;
   }
   bool read(uint32_t off, uint8_t* b, uint32_t len) const override {
     if ((uint64_t)off + len > _total) {
       return false;
     }
-    memcpy(b, _ram + off, len);
+    memcpy(b, &_ram[off], len);
     return true;
   }
   uint32_t capacity() const override { return CAP; }
@@ -185,13 +188,13 @@ public:
   void clear() override { _total = 0; }
   void checkpoint() override {
     if (_total > TRAILER) {
-      memcpy(_flash, _ram, _total - TRAILER);
+      memcpy(_flash.data(), _ram.data(), _total - TRAILER);
     }
   }
-  void finalize() override { memcpy(_flash, _ram, _total); }
+  void finalize() override { memcpy(_flash.data(), _ram.data(), _total); }
   bool reopen() override {
-    memcpy(_ram, _flash, CAP);
-    if (memcmp(_ram, mesh::ota::MOTA_MAGIC, 4) != 0) {
+    memcpy(_ram.data(), _flash.data(), CAP);
+    if (memcmp(_ram.data(), mesh::ota::MOTA_MAGIC, 4) != 0) {
       return false;
     }
     uint32_t t = mesh::ota::rd_u32le(&_ram[4]);
@@ -201,7 +204,7 @@ public:
     _total = t;
     return true;
   }
-  const uint8_t* data() const { return _ram; }
+  const uint8_t* data() const { return _ram.data(); }
 };
 
 // ---- the simulated mesh: sender radio, one relay, the repeater ------------------------------------
@@ -885,6 +888,22 @@ static void testStops() {
     CHECK(io.rx->state() == PCES_OTA_IDLE);
   }
   {
+    // Larger than the repeater's staging store: the manifest is refused and nothing more is sent.
+    SimIo io;
+    OtaSender s(io);
+    io.sender = &s;
+    Mota m = makeMota(300 * 1024, 10, MOTA_CODEC_FULL, NULL, 5, false);
+    io.file = &m.bytes;
+    MotaInfo info;
+    CHECK(check(m.bytes, info) == MOTA_OK);
+    CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+    s.resume();
+    runUntil(io, s, 3600000, PH_COMPLETE, PH_COMPLETE);
+    CHECK(s.phase() == PH_STOPPED);
+    CHECK(s.stopReason() == STOP_NO_FIT);
+    CHECK(io.fragments_sent == 0);
+  }
+  {
     // Another firmware staged: stopped, it is the operator's to abort.
     SimIo io;
     OtaSender s(io);
@@ -1093,7 +1112,158 @@ static void testHoldFlag() {
   CHECK(!s.holdActive());   // complete: nothing held
 }
 
-int main() {
+
+// ---- .mota files made by PCES-Firmware's tools/mota (motalib, make_delta) --------------------------
+//
+// With a directory argument, every file listed in <dir>/expected.txt ("<name> <result> <base hash
+// hex or ->") is checked, and each one that should pass is then sent through the simulated repeater.
+
+static std::vector<uint8_t> readWholeFile(const std::string& path) {
+  std::vector<uint8_t> bytes;
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == NULL) {
+    return bytes;
+  }
+  uint8_t buf[4096];
+  size_t n = fread(buf, 1, sizeof(buf), f);
+  while (n > 0) {
+    bytes.insert(bytes.end(), buf, buf + n);
+    n = fread(buf, 1, sizeof(buf), f);
+  }
+  fclose(f);
+  return bytes;
+}
+
+static bool parseHex8(const char* text, uint8_t* out) {
+  if (strlen(text) != 16) {
+    return false;
+  }
+  for (int i = 0; i < 8; i++) {
+    unsigned int v = 0;
+    if (sscanf(text + i * 2, "%2x", &v) != 1) {
+      return false;
+    }
+    out[i] = (uint8_t)v;
+  }
+  return true;
+}
+
+static const char* motaResultName(MotaCheckResult r) {
+  switch (r) {
+    case MOTA_OK:
+      return "MOTA_OK";
+    case MOTA_READ_ERROR:
+      return "MOTA_READ_ERROR";
+    case MOTA_TOO_SHORT:
+      return "MOTA_TOO_SHORT";
+    case MOTA_BAD_MAGIC:
+      return "MOTA_BAD_MAGIC";
+    case MOTA_BAD_TOTAL:
+      return "MOTA_BAD_TOTAL";
+    case MOTA_BAD_TRAILER:
+      return "MOTA_BAD_TRAILER";
+    case MOTA_BAD_FORMAT:
+      return "MOTA_BAD_FORMAT";
+    case MOTA_BAD_HASH_ALGO:
+      return "MOTA_BAD_HASH_ALGO";
+    case MOTA_BAD_BLOCK_SIZE:
+      return "MOTA_BAD_BLOCK_SIZE";
+    case MOTA_BAD_SIZES:
+      return "MOTA_BAD_SIZES";
+    case MOTA_TOO_MANY_BLOCKS:
+      return "MOTA_TOO_MANY_BLOCKS";
+    case MOTA_LEAF_MISMATCH:
+      return "MOTA_LEAF_MISMATCH";
+    case MOTA_LEAF_ALL_ONES:
+      return "MOTA_LEAF_ALL_ONES";
+    case MOTA_BAD_ROOT:
+      return "MOTA_BAD_ROOT";
+    case MOTA_ALREADY_APPROVED:
+      return "MOTA_ALREADY_APPROVED";
+    case MOTA_BAD_CODEC:
+      return "MOTA_BAD_CODEC";
+    case MOTA_FLAGS_CODEC_MISMATCH:
+      return "MOTA_FLAGS_CODEC_MISMATCH";
+    case MOTA_BAD_IMAGE_HASH:
+      return "MOTA_BAD_IMAGE_HASH";
+    case MOTA_NO_VERIFIER:
+      return "MOTA_NO_VERIFIER";
+    case MOTA_BAD_SIGNATURE:
+      return "MOTA_BAD_SIGNATURE";
+  }
+  return "?";
+}
+
+static void sendRealFile(const std::vector<uint8_t>& bytes, const MotaInfo& info,
+                         const char* base_hex, const char* name) {
+  SimIo io;
+  // The repeater runs the image the delta was made from, and stages every codec.
+  if (strcmp(base_hex, "-") != 0) {
+    parseHex8(base_hex, io.self.fw.body_hash);
+  }
+  io.self.fw.target_id = info.target_id;
+  uint32_t codecs = ALL_CODECS | PCES_OTA_CODEC_BIT(mesh::ota::CODEC_DETOOLS_INPLACE);
+  delete io.rx;
+  io.rx = new PcesOta();
+  io.rx->begin(&io.store, &io.self, codecs);
+
+  OtaSender s(io);
+  io.sender = &s;
+  io.file = &bytes;
+  CHECK(s.startNew(info, name, REPEATER_PUB, oneRelay(), 60));
+  s.resume();
+  runUntil(io, s, 48 * 3600 * 1000u, PH_COMPLETE, PH_STOPPED);
+  if (s.phase() != PH_COMPLETE) {
+    printf("  %s: phase %d, stop reason %d\n", name, (int)s.phase(), (int)s.stopReason());
+  }
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(io.floods == 0);
+  CHECK(io.replay_drops == 0);
+  Mota m;
+  m.bytes = bytes;
+  memcpy(m.mid, info.mid, 4);
+  m.block_count = info.block_count;
+  CHECK(stagedEquals(io, m));
+  printf("  %s: %u blocks staged, %d requests, %u min\n", name, (unsigned)info.block_count,
+         io.requests, (unsigned)(io.ms / 60000));
+}
+
+static void testRealFiles(const char* dir) {
+  std::string list_path = std::string(dir) + "/expected.txt";
+  FILE* list = fopen(list_path.c_str(), "r");
+  CHECK(list != NULL);
+  if (list == NULL) {
+    return;
+  }
+  char name[128];
+  char expected[64];
+  char base_hex[32];
+  int files = 0;
+  while (fscanf(list, "%127s %63s %31s", name, expected, base_hex) == 3) {
+    files++;
+    std::vector<uint8_t> bytes = readWholeFile(std::string(dir) + "/" + name + ".mota");
+    CHECK(!bytes.empty());
+    MotaInfo info;
+    MotaCheckResult r = check(bytes, info);
+    const char* got = motaResultName(r);
+    if (strcmp(got, expected) != 0) {
+      printf("  %s: expected %s, got %s (%s)\n", name, expected, got, motaCheckText(r));
+      fails++;
+      continue;
+    }
+    if (r == MOTA_OK) {
+      char version[32];
+      formatFwVersion(info.fw_version, version, sizeof(version));
+      printf("  %s: ok, %s, codec %u, %u blocks of %u\n", name, version, (unsigned)info.codec,
+             (unsigned)info.block_count, (unsigned)info.block_size);
+      sendRealFile(bytes, info, base_hex, name);
+    }
+  }
+  fclose(list);
+  CHECK(files > 0);
+}
+
+int main(int argc, char** argv) {
   uint8_t seed[32];
   for (int i = 0; i < 32; i++) {
     seed[i] = (uint8_t)(i * 7 + 1);
@@ -1114,6 +1284,9 @@ int main() {
   testLossyWithReboots(2, 0.20, 0.35);
   testLossyWithReboots(3, 0.05, 0.50);
   testLossyWithReboots(4, 0.30, 0.30);
+  if (argc > 1) {
+    testRealFiles(argv[1]);
+  }
 
   if (fails == 0) {
     printf("all passed\n");

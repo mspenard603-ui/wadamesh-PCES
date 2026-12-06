@@ -1332,7 +1332,10 @@ void OtaSender::sendCliCommand(const char* command) {
   openWindow(WK_CLI, 0);
   // A two-character prefix and '|': the repeater echoes it, so the reply can be told apart.
   _cli_seq = (uint8_t)((_cli_seq + 1) % 10);
-  snprintf(_cli_prefix, sizeof(_cli_prefix), "o%u|", (unsigned)_cli_seq);
+  _cli_prefix[0] = 'o';
+  _cli_prefix[1] = (char)('0' + _cli_seq);
+  _cli_prefix[2] = '|';
+  _cli_prefix[3] = '\0';
   char text[48];
   snprintf(text, sizeof(text), "%s%s", _cli_prefix, command);
   uint32_t ts = 0;
@@ -1448,7 +1451,13 @@ void OtaSender::tickInstall() {
   if (step == INS_WAIT_VER) {
     if (_win.cli_answered) {
       _win.cli_answered = false;
-      snprintf(_st.installed_version, VERSION_TEXT_LEN, "%s", _cli_reply);
+      // Keep what fits: the version and build date come first in the reply.
+      size_t keep = strlen(_cli_reply);
+      if (keep > VERSION_TEXT_LEN - 1) {
+        keep = VERSION_TEXT_LEN - 1;
+      }
+      memcpy(_st.installed_version, _cli_reply, keep);
+      _st.installed_version[keep] = '\0';
       _st.install_step = INS_NONE;
       setPhase(PH_INSTALLED);
       return;
