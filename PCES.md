@@ -376,33 +376,44 @@ flashed mid-run with the logging build and resumed; the session log covers the r
 Route P was `F7C3` (one relay, 2-byte hashes) throughout. Answer delays through the relay: login
 1.6 to 3.0 s, STATUS 1.3 s, DATA 2.7 s, INFO 4.3 s; spacing between DATA fragments 4.0 s after a
 68-byte fragment, 5.8 s after a full one. One INFO went unanswered within its 6.1 s timeout and the
-next was answered after 4.3 s: INFO through a relay is the closest margin seen. The spec then
-changed (PCES-Firmware `cae2987`): the timeout takes the largest answer (7.4 s over one relay at
-SF7 / 62.5 kHz), counts from TX done, and a late answer still counts. Those changes are in, and the
-log now separates queueing from time on air. Over the same relay with that build, 2026-12-07:
-v1.1.63 to v1.1.0, 6 blocks at 60 windows an hour, staged in 17 minutes; installed, `ver` gave
-v1.1.0 at the first try. Every request, login, PATH and CLI command logged its TX done. From
-queueing to TX done took 0.2 s for INFO and STATUS and 0.57 s for a full DATA fragment, which is
-mostly the packet's own time on air (TX done comes when the packet has gone out). Twice it took
-1.0 to 1.2 s, waiting for a clear channel. Answers came 1.1 to 2.4 s after TX done (INFO 1.8 s,
-STATUS 1.1 s, LEAVES 1.3 s, MANIFEST 1.8 to 2.2 s, DATA 1.4 to 2.4 s, login 1.5 to 2.7 s); the
-timeouts were 8.5 to 9.3 s for DATA. Two DATA windows in a row (block 5) went unanswered and no
-late answer followed, so both were lost on air, not slow; the next probe was answered. The first
-login of the session also went unanswered. 57 fragments went out for the 6 blocks; at least 4 were lost. No answer came late in this
-run, so the late-answer path has run only in the host tests. Then the wrong-base check, the same day:
-with the repeater on v1.1.0, the v1.1.63-to-v1.1.0 delta. The login was answered, INFO reported
-body `2705310c2373b77b` (v1.1.0, as `ota image` gives for it) and state idle, and the session
-stopped at once with "The delta was made from another image than the one running." No MANIFEST
-or DATA went out, and nothing was staged. Then the default pacing, the same day: v1.1.0 to v1.1.63 over the
-same relay at 6 windows an hour. 13 windows, each 10 minutes after the last, staged the 6 blocks
-in 2 h 10 min with one login. 12 windows were answered; the unanswered one (a two-fragment resend)
-was followed by an answered probe. Answers came 1.1 to 4.0 s after TX done (the 4.0 s one after
-a 1 s wait for a clear channel at our end). 47 fragments went out; at least 3 were lost.
-`ota install` was answered OK in 2.5 s. The log copied off the card ends there, but the repeater
-then reported `ver` v1.18.0-pces_v1.1.63, `ota image` body `dbac199714fb1fb9`, and `ota status`
-idle, boot normal. The install took
+next was answered after 4.3 s: INFO through a relay is the closest margin seen. The install took
 3 min 6 s: `ota install` answered OK in 3 s, the 2-minute reboot wait, a login (1.6 s), a `ver`
 without a reply, and a second `ver` answered in 1.9 s.
+
+The spec then changed (PCES-Firmware `cae2987`): the timeout takes the largest answer (7.4 s over
+one relay at SF7 / 62.5 kHz), counts from TX done, and a late answer still counts. Those changes
+are in, and the log separates queueing from time on air. The runs with that build, all on
+2026-12-07 over the same relay (`F7C3`) to NH-AUBURN:
+
+- **v1.1.63 to v1.1.0, 60 windows an hour.** 6 blocks staged in 17 minutes; installed, `ver`
+  gave v1.1.0 at the first try. Every request, login, PATH and CLI command logged its TX done.
+  From queueing to TX done took 0.2 s for INFO and STATUS and 0.57 s for a full DATA fragment,
+  which is mostly the packet's own time on air (TX done comes when the packet has gone out);
+  twice 1.0 to 1.2 s, waiting for a clear channel. Answers came 1.1 to 2.4 s after TX done
+  (INFO 1.8 s, STATUS 1.1 s, LEAVES 1.3 s, MANIFEST 1.8 to 2.2 s, DATA 1.4 to 2.4 s, login 1.5
+  to 2.7 s); the DATA timeouts were 8.5 to 9.3 s. Two DATA windows in a row went unanswered and
+  no late answer followed, so both were lost on air, not slow; the next probe was answered. 57
+  fragments went out for the 6 blocks; at least 4 were lost.
+- **Wrong base.** With the repeater on v1.1.0, the v1.1.63-to-v1.1.0 delta: the login was
+  answered, INFO reported body `2705310c2373b77b` (v1.1.0) and state idle, and the session
+  stopped at once with "The delta was made from another image than the one running." No
+  MANIFEST or DATA went out, and nothing was staged.
+- **v1.1.0 to v1.1.63 at the default 6 windows an hour.** 13 windows, each 10 minutes after the
+  last, staged the 6 blocks in 2 h 10 min with one login. 12 were answered; the unanswered one
+  (a two-fragment resend) was followed by an answered probe. Answers came 1.1 to 4.0 s after TX
+  done (the 4.0 s one after a 1 s wait for a clear channel at our end). 47 fragments went out; at
+  least 3 were lost. `ota install` was answered OK in 2.5 s. The T-Deck was restarted 3.5
+  minutes later, before its own login and `ver` (the session came back paused, still
+  installing); the repeater then reported `ver` v1.18.0-pces_v1.1.63, `ota image` body
+  `dbac199714fb1fb9`, and `ota status` idle, boot normal.
+- **Abort.** v1.1.63 to v1.1.0 at 60 windows an hour. With 3 of the 6 blocks staged, **Abort on
+  the repeater** was tapped while a DATA window waited for its answer. The window ran to its
+  timeout, the ABORT went out at once, and its answer came 1.4 s after TX done with status OK
+  and state idle; the session stopped as aborted. This run lost more answers than the others
+  (2 of the first 3 INFO, one STATUS, one answer in each of two MANIFEST windows), each followed
+  by an answered window.
+
+No answer came late in any of these runs, so the late-answer path has run only in the host tests.
 
 ## Not done in this proof of concept
 
