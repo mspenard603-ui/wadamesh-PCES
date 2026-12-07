@@ -717,12 +717,27 @@ void otaInstallCb(lv_event_t* e) {
   showConfirm(msg, TR("Install"), otaInstallConfirmed);
 }
 
-void otaForgetCb(lv_event_t* e) {
-  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_ota) {
+void otaForgetConfirmed() {
+  if (!s_ota) {
     return;
   }
   otaForgetSession();
   otaRender();
+}
+
+// Always there: it needs nothing from the repeater. A running session asks first, as whatever the
+// repeater has staged stays there.
+void otaForgetCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_ota) {
+    return;
+  }
+  if (otaSessionRunning()) {
+    showConfirm(TR("Stop sending and close this session? Nothing more goes to the repeater; what it has "
+                   "staged stays until ABORT or `ota abort` there."),
+                TR("Close"), otaForgetConfirmed);
+    return;
+  }
+  otaForgetConfirmed();
 }
 
 // ---- page ---------------------------------------------------------------------------------
@@ -1015,9 +1030,7 @@ void otaRenderSession() {
   if (p != pces_ota::PH_INSTALL && p != pces_ota::PH_INSTALLED) {
     setButton(act, UI_ICON_TRASH_2, "Abort on the repeater", otaAbortCb, nullptr, SET_DANGER);
   }
-  if (ended || s->paused()) {
-    setButton(act, UI_ICON_X, "Close this session", otaForgetCb);
-  }
+  setButton(act, UI_ICON_X, "Close this session", otaForgetCb);
 }
 
 void otaRenderSavedUnusable() {
