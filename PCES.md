@@ -345,7 +345,12 @@ file's header): `test/test_pces_ota_sender.cpp`. It covers:
 blocks) and tampered copies. Given that directory, the host test checks every file and sends each
 valid one through the simulated repeater.
 
-Not yet on air: the first run is against a bench repeater over one relay.
+On air, 2026-12-06: T-Deck to a SenseCAP Solar (`SenseCap_Solar_repeater_pces_ota`) as a direct
+neighbour (route P zero hops, not yet over a relay). The 6-block delta from the release image
+v1.18.0-pces_v1.1.0 (body `2705310c2373b77b`) to a bench build v1.18.0-pces_v1.1.63 (body
+`dbac199714fb1fb9`, the same source with another version): 16 windows, 15 answered; install
+confirmed, then `ver` and `ota image` on the repeater gave the new version and body, `ota status`
+idle, boot normal. Still to do: the way back, a run over one relay, and a power cut mid-transfer.
 
 ## Not done in this proof of concept
 

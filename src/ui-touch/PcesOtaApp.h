@@ -1018,7 +1018,12 @@ void otaRenderSession() {
     pces_ota::formatFwVersion(in.fw_version, ver, sizeof(ver));
     pces_ota::formatHex(in.body_hash, 8, hex, sizeof(hex));
     snprintf(buf, sizeof(buf), "%s, body %s", ver, hex);
-    setInfoRow(card, TR("It runs"), buf);
+    // INFO is from before the install; after it, "It reports" above has the new version.
+    if (s->phase() == pces_ota::PH_INSTALLED) {
+      setInfoRow(card, TR("Ran before"), buf);
+    } else {
+      setInfoRow(card, TR("It runs"), buf);
+    }
   }
 
   // Actions.
