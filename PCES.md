@@ -351,7 +351,9 @@ v1.18.0-pces_v1.1.0 (body `2705310c2373b77b`) to a bench build v1.18.0-pces_v1.1
 `dbac199714fb1fb9`, the same source with another version): 16 windows, 15 answered; install
 confirmed, then `ver` and `ota image` on the repeater gave the new version and body, `ota status`
 idle, boot normal. The way back (v1.1.63 to v1.1.0) the same way: `ota image` gave body
-`2705310c2373b77b` again. Still to do: a run over one relay, and a power cut mid-transfer.
+`2705310c2373b77b` again. During that transfer both the repeater and the T-Deck were power-cycled
+mid-transfer: the session came back paused on the T-Deck, Resume logged in again, and the transfer
+went on to install. Still to do: a run over one relay.
 
 ## Not done in this proof of concept
 
