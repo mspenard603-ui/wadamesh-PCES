@@ -360,7 +360,9 @@ confirmed, then `ver` and `ota image` on the repeater gave the new version and b
 idle, boot normal. The way back (v1.1.63 to v1.1.0) the same way: `ota image` gave body
 `2705310c2373b77b` again. During that transfer both the repeater and the T-Deck were power-cycled
 mid-transfer: the session came back paused on the T-Deck, Resume logged in again, and the transfer
-went on to install. Still to do: a run over one relay.
+went on to install. Over one relay, 2026-12-07: v1.1.0 to v1.1.63 again, route P the relay's
+hash; installed, `ver` and `ota image` gave v1.1.63 and body `dbac199714fb1fb9`. The T-Deck was
+flashed mid-run with the logging build and resumed; the session log covers the rest of that run.
 
 ## Not done in this proof of concept
 
