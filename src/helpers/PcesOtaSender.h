@@ -182,7 +182,7 @@ struct OtaSenderState {
   uint8_t install_sends;          // `ota install` commands sent
   uint8_t install_ok_seen;        // `ota install` answered OK
   uint32_t windows_sent;
-  uint32_t answers;
+  uint32_t answers;               // windows with at least one answer
   char installed_version[VERSION_TEXT_LEN];   // the repeater's `ver` after the install
 };
 

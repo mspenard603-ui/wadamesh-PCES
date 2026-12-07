@@ -578,7 +578,11 @@ bool OtaSender::handleSendResult(SendResult r) {
 void OtaSender::noteAnswer() {
   _st.quiet_windows = 0;
   _st.last_answer_unix = _io.unixNow();
-  _st.answers++;
+  // Counted once per window, so it compares with windows_sent: a window can hold several answered
+  // requests (MANIFEST's two halves).
+  if (!_win.any_answer) {
+    _st.answers++;
+  }
   _win.any_answer = true;
 }
 

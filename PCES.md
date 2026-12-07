@@ -350,7 +350,8 @@ neighbour (route P zero hops, not yet over a relay). The 6-block delta from the 
 v1.18.0-pces_v1.1.0 (body `2705310c2373b77b`) to a bench build v1.18.0-pces_v1.1.63 (body
 `dbac199714fb1fb9`, the same source with another version): 16 windows, 15 answered; install
 confirmed, then `ver` and `ota image` on the repeater gave the new version and body, `ota status`
-idle, boot normal. Still to do: the way back, a run over one relay, and a power cut mid-transfer.
+idle, boot normal. The way back (v1.1.63 to v1.1.0) the same way: `ota image` gave body
+`2705310c2373b77b` again. Still to do: a run over one relay, and a power cut mid-transfer.
 
 ## Not done in this proof of concept
 

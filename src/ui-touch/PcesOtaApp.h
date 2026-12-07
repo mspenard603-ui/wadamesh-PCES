@@ -1001,7 +1001,7 @@ void otaRenderSession() {
     snprintf(buf, sizeof(buf), "%u / %u", (unsigned)s->leavesConfirmed(), (unsigned)st.block_count);
     setInfoRow(card, TR("Leaves"), buf);
   }
-  snprintf(buf, sizeof(buf), TR("%u sent, %u answers"), (unsigned)st.windows_sent, (unsigned)st.answers);
+  snprintf(buf, sizeof(buf), TR("%u sent, %u answered"), (unsigned)st.windows_sent, (unsigned)st.answers);
   setInfoRow(card, TR("Windows"), buf);
   if (s->active() && !s->paused()) {
     s_ota_next_label = setInfoRow(card, TR("Next window"), "");
