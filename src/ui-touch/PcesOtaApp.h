@@ -400,6 +400,28 @@ bool otaOnCliReply(const ContactInfo& contact, const char* text) {
 
 // ---- the service tick ---------------------------------------------------------------------
 
+// The install step in words. The login step names what follows it.
+const char* otaInstallStepText(pces_ota::InstallStep step, uint8_t next) {
+  switch (step) {
+    case pces_ota::INS_SEND:
+      return TR("Sending `ota install`");
+    case pces_ota::INS_WAIT_REPLY:
+      return TR("Waiting for its reply");
+    case pces_ota::INS_WAIT_REBOOT:
+      return TR("Waiting 2 min for the repeater to restart");
+    case pces_ota::INS_LOGIN:
+      if (next == pces_ota::INS_SEND) {
+        return TR("Logging in again, then `ota install` again");
+      }
+      return TR("Logging in again, then `ver`");
+    case pces_ota::INS_SEND_VER:
+    case pces_ota::INS_WAIT_VER:
+      return TR("Asking its version (`ver`)");
+    default:
+      return "";
+  }
+}
+
 uint32_t otaSignature() {
   // What the screen shows, folded: a change rebuilds it.
   uint32_t sig = s_ota->view;
@@ -1047,6 +1069,10 @@ void otaRenderSession() {
   }
   if (s->phase() == pces_ota::PH_INSTALLED) {
     setInfoRow(card, TR("It reports"), st.installed_version);
+  }
+  if (st.install_step != pces_ota::INS_NONE) {
+    // "Installing" covers several minutes: say which step it is on.
+    setInfoRow(card, TR("Step"), otaInstallStepText((pces_ota::InstallStep)st.install_step, st.install_next));
   }
 
   snprintf(buf, sizeof(buf), "%u / %u", (unsigned)st.blocks_present, (unsigned)st.block_count);

@@ -363,6 +363,12 @@ mid-transfer: the session came back paused on the T-Deck, Resume logged in again
 went on to install. Over one relay, 2026-12-07: v1.1.0 to v1.1.63 again, route P the relay's
 hash; installed, `ver` and `ota image` gave v1.1.63 and body `dbac199714fb1fb9`. The T-Deck was
 flashed mid-run with the logging build and resumed; the session log covers the rest of that run.
+Route P was `F7C3` (one relay, 2-byte hashes) throughout. Answer delays through the relay: login
+1.6 to 3.0 s, STATUS 1.3 s, DATA 2.7 s, INFO 4.3 s; spacing between DATA fragments 4.0 s after a
+68-byte fragment, 5.8 s after a full one. One INFO went unanswered within its 6.1 s timeout and the
+next was answered after 4.3 s: INFO through a relay is the closest margin seen. The install took
+3 min 6 s: `ota install` answered OK in 3 s, the 2-minute reboot wait, a login (1.6 s), a `ver`
+without a reply, and a second `ver` answered in 1.9 s.
 
 ## Not done in this proof of concept
 
