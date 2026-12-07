@@ -17,6 +17,9 @@ const uint32_t SPACING_MAX_TRANSMITTERS = 3;
 const uint32_t SPACING_FACTOR = 2;
 const uint32_t ANSWER_TURNAROUND_MS = 300;
 const uint32_t ANSWER_MARGIN_MS = 3000;
+// The answer timer starts when the request leaves the radio. Should the radio not report that,
+// the timer starts this long after the request was queued.
+const uint32_t TX_DONE_WAIT_MS = 10000;
 
 // Airtime estimate of an encrypted packet: payload plus the 4-byte timestamp rounded up to the
 // cipher block, plus about 16 bytes of header, hashes and MAC, plus the path.
@@ -24,18 +27,16 @@ const uint32_t TIMESTAMP_LEN = 4;
 const uint32_t CIPHER_BLOCK = 16;
 const uint32_t PACKET_OVERHEAD = 16;
 
-// A login: the timestamp and up to 15 characters of password. Its answer is about 13 bytes.
+// A login: the timestamp and up to 15 characters of password.
 const uint32_t LOGIN_REQUEST_LEN = 4 + 15;
-const uint32_t LOGIN_ANSWER_LEN = 13;
 // A first login's answer floods back once: give it longer.
 const uint32_t FLOOD_ANSWER_EXTRA_MS = 20000;
 // Commsol waits about this long after the login answer before its PATH packet.
 const uint32_t SEED_DELAY_MS = 5000;
 // A PATH packet carrying the reverse route: no request payload to speak of.
 const uint32_t PATH_PACKET_LEN = 4;
-// A CLI command and its reply.
+// A CLI command, and the extra time the repeater may take to run it.
 const uint32_t CLI_REQUEST_LEN = 20;
-const uint32_t CLI_ANSWER_LEN = 100;
 const uint32_t CLI_EXTRA_MS = 8000;
 
 // Answer lengths after the tag.
@@ -161,6 +162,19 @@ static const char* opName(uint8_t op) {
     case 0x05: return "ABORT";
   }
   return "?";
+}
+
+// The phase that sends windows of this op.
+static OtaPhase phaseForOp(uint8_t op) {
+  switch (op) {
+    case 0x00: return PH_INFO;
+    case 0x01: return PH_MANIFEST;
+    case 0x02: return PH_LEAVES;
+    case 0x03: return PH_DATA;
+    case 0x04: return PH_STATUS;
+    case 0x05: return PH_ABORT;
+  }
+  return PH_NONE;
 }
 
 const char* phaseText(OtaPhase p) {
@@ -357,7 +371,7 @@ bool OtaSender::load(const OtaSenderState& saved, const MotaInfo& info) {
 }
 
 void OtaSender::logEvent(const char* event, const char* fmt, ...) {
-  char detail[160];
+  char detail[240];
   va_list args;
   va_start(args, fmt);
   vsnprintf(detail, sizeof(detail), fmt, args);
@@ -536,11 +550,26 @@ uint32_t OtaSender::requestSpacingMs(uint32_t request_len) {
   return transmitters * hopMs(request_len) * SPACING_FACTOR;
 }
 
-uint32_t OtaSender::answerTimeoutMs(uint32_t request_len, uint32_t answer_len) {
+uint32_t OtaSender::answerTimeoutMs(uint32_t request_len) {
   uint32_t legs = relays() + 1;
   uint32_t out = legs * hopMs(request_len);
-  uint32_t back = legs * hopMs(answer_len);
+  // The largest answer, whatever was asked: an answer's size isn't always the op's own.
+  uint32_t back = legs * hopMs(MAX_ANSWER_LEN);
   return out + ANSWER_TURNAROUND_MS + back + ANSWER_MARGIN_MS;
+}
+
+// The login's timeout. A first login's answer floods back: it gets longer.
+uint32_t OtaSender::loginTimeoutMs() {
+  uint32_t timeout = answerTimeoutMs(LOGIN_REQUEST_LEN);
+  if (!_st.logged_in_before) {
+    timeout += FLOOD_ANSWER_EXTRA_MS;
+  }
+  return timeout;
+}
+
+// A CLI command's timeout: the repeater may take a while to run it.
+uint32_t OtaSender::cliTimeoutMs() {
+  return answerTimeoutMs(CLI_REQUEST_LEN) + CLI_EXTRA_MS;
 }
 
 uint32_t OtaSender::secondsToNextWindow() {
@@ -947,7 +976,9 @@ void OtaSender::sendDue() {
     recordTimestamp(tag);
     r.tag = tag;
     r.sent = true;
-    r.sent_ms = now;
+    r.queued_ms = now;
+    r.tx_done = false;
+    r.tx_done_ms = 0;
     logEvent("send", "%s %u/%u; %u bytes; ts %lu%s", opName(_win.op), (unsigned)(_win.next + 1),
              (unsigned)_win.count, (unsigned)r.len, (unsigned long)tag,
              r.answer_len > 0 ? "; answer wanted" : "");
@@ -955,18 +986,78 @@ void OtaSender::sendDue() {
     if (_win.next < _win.count) {
       _win.next_send_ms = now + requestSpacingMs(r.len);
     } else {
-      // Every request is out: wait for the answers, the longest from the last one.
-      uint32_t answer_len = r.answer_len;
-      if (answer_len == 0) {
-        answer_len = MANIFEST_ANSWER_LEN;
-      }
-      _win.deadline_ms = now + answerTimeoutMs(r.len, answer_len);
+      // Every request is queued. The timeout counts from the last one's TX done (onTxDone);
+      // until the radio reports it, this deadline allows for a slow start.
+      _win.deadline_ms = now + TX_DONE_WAIT_MS + answerTimeoutMs(r.len);
     }
   }
 }
 
+void OtaSender::onTxDone(TxKind kind) {
+  if (!_have_session) {
+    return;
+  }
+  uint32_t now = _io.nowMs();
+  if (kind == TX_REQUEST) {
+    noteRequestTxDone(now);
+    return;
+  }
+  if (kind == TX_LOGIN) {
+    if (_win.kind != WK_LOGIN || _win.login_step != LS_WAIT_ANSWER || _win.tx_done) {
+      return;
+    }
+    _win.tx_done = true;
+    _win.tx_done_ms = now;
+    logEvent("tx_done", "login; %lu ms after queueing", (unsigned long)(now - _win.queued_ms));
+    if (_win.open && !_win.login_answered) {
+      _win.deadline_ms = now + loginTimeoutMs();
+    }
+    return;
+  }
+  if (kind == TX_CLI) {
+    if (_win.kind != WK_CLI || _win.tx_done) {
+      return;
+    }
+    _win.tx_done = true;
+    _win.tx_done_ms = now;
+    logEvent("tx_done", "cli; %lu ms after queueing", (unsigned long)(now - _win.queued_ms));
+    if (_win.open && !_win.cli_answered) {
+      _win.deadline_ms = now + cliTimeoutMs();
+    }
+    return;
+  }
+  if (kind == TX_PATH) {
+    logEvent("tx_done", "path seed");
+  }
+}
+
+// The radio sends in order: the TX done is the oldest queued request's that hasn't had one. The
+// last request's TX done starts the answer timer.
+void OtaSender::noteRequestTxDone(uint32_t now) {
+  if (_win.kind != WK_REQUESTS) {
+    return;
+  }
+  for (uint8_t i = 0; i < _win.next; i++) {
+    Request& r = _win.req[i];
+    if (!r.sent || r.tx_done) {
+      continue;
+    }
+    r.tx_done = true;
+    r.tx_done_ms = now;
+    logEvent("tx_done", "%s %u/%u; %lu ms after queueing", opName(_win.op), (unsigned)(i + 1),
+             (unsigned)_win.count, (unsigned long)(now - r.queued_ms));
+    bool last = i + 1 == _win.count;
+    if (last && _win.open) {
+      _win.deadline_ms = now + answerTimeoutMs(r.len);
+    }
+    return;
+  }
+}
+
 bool OtaSender::onAnswer(uint32_t tag, const uint8_t* data, uint32_t len) {
-  if (!_have_session || !_win.open || _win.kind != WK_REQUESTS) {
+  // The window's requests stay in _win after it closes, until the next window opens: an answer
+  // that comes after the timeout still finds its request.
+  if (!_have_session || _win.kind != WK_REQUESTS) {
     return false;
   }
   Request* match = NULL;
@@ -987,10 +1078,35 @@ bool OtaSender::onAnswer(uint32_t tag, const uint8_t* data, uint32_t len) {
     return true;   // ours, but not an answer this sender understands
   }
   match->answered = true;
-  logAnswer(*match, data, len);
+  if (!_win.open) {
+    useLateAnswer(match, data, len);
+    save();
+    return true;
+  }
+  logAnswer("answer", *match, data, len);
   noteAnswer();
+  useAnswer(match, data, len);
+  if (_win.open) {
+    // Close early once every request that asked for an answer has one.
+    bool all = _win.next >= _win.count;
+    for (uint8_t i = 0; i < _win.count && all; i++) {
+      if (_win.req[i].answer_len > 0 && !_win.req[i].answered) {
+        all = false;
+      }
+    }
+    if (all) {
+      closeWindow();
+    }
+  }
+  if (!_win.open) {
+    save();
+  }
+  return true;
+}
 
-  // The answer is processed now, so it needn't be kept: each op's handler reads what it needs.
+// What an answer tells: the next window is planned from it.
+void OtaSender::useAnswer(Request* match, const uint8_t* data, uint32_t len) {
+  // Each op's handler reads what it needs: the answer isn't kept.
   uint8_t status = data[1];
   uint8_t rstate = data[2];
   switch (_win.op) {
@@ -1131,56 +1247,88 @@ bool OtaSender::onAnswer(uint32_t tag, const uint8_t* data, uint32_t len) {
     default:
       break;
   }
-  if (_win.open) {
-    // Close early once every request that asked for an answer has one.
-    bool all = _win.next >= _win.count;
-    for (uint8_t i = 0; i < _win.count && all; i++) {
-      if (_win.req[i].answer_len > 0 && !_win.req[i].answered) {
-        all = false;
-      }
-    }
-    if (all) {
-      closeWindow();
-    }
-  }
-  if (!_win.open) {
-    save();
-  }
-  return true;
 }
 
-// One line per answer: the status, the repeater's state, the delay since its request, and what
-// the op reports.
-void OtaSender::logAnswer(const Request& r, const uint8_t* a, uint32_t len) {
+// An answer that came after its window timed out. It counts as an answer (the timeout wasn't a
+// loss), and while the session is still where that window left it, the next window is planned
+// from it.
+void OtaSender::useLateAnswer(Request* match, const uint8_t* data, uint32_t len) {
+  logAnswer("late_answer", *match, data, len);
+  noteAnswer();
+  OtaPhase p = (OtaPhase)_st.phase;
+  OtaPhase window_phase = phaseForOp(_win.op);
+  if (_paused || (p != window_phase && p != PH_QUIET_WAIT)) {
+    logEvent("late_answer", "not used: the session has moved on (%s)", phaseText(p));
+    return;
+  }
+  if (p == PH_QUIET_WAIT) {
+    // The window counted as the last of the quiet ones: no rest after all, and the login holds.
+    logEvent("late_answer", "the quiet rest is called off");
+    _logged_in = true;
+    setPhase(window_phase);
+  }
+  useAnswer(match, data, len);
+  if (_win.op == OP_STATUS && (OtaPhase)_st.phase == PH_STATUS) {
+    finishStatusRound();
+  }
+}
+
+// "N ms after TX done, M ms after queueing": where an answer's time went. Without a TX done from
+// the radio, only the time since queueing.
+void OtaSender::delayText(uint32_t queued_ms, bool tx_done, uint32_t tx_done_ms, char* out, size_t size) {
+  uint32_t now = _io.nowMs();
+  unsigned long since_queued = (unsigned long)(now - queued_ms);
+  if (tx_done) {
+    unsigned long since_tx = (unsigned long)(now - tx_done_ms);
+    snprintf(out, size, "%lu ms after TX done, %lu ms after queueing", since_tx, since_queued);
+  } else {
+    snprintf(out, size, "%lu ms after queueing (no TX done seen)", since_queued);
+  }
+}
+
+// An answer's timing: its delays, and for a late one how far past the timeout it came.
+void OtaSender::answerTiming(const Request& r, char* out, size_t size) {
+  delayText(r.queued_ms, r.tx_done, r.tx_done_ms, out, size);
+  if (_win.open) {
+    return;
+  }
+  size_t used = strlen(out);
+  unsigned long past = (unsigned long)(_io.nowMs() - _win.deadline_ms);
+  snprintf(out + used, size - used, ", %lu ms past the timeout", past);
+}
+
+// One line per answer: the status, the repeater's state, its timing, and what the op reports.
+void OtaSender::logAnswer(const char* event, const Request& r, const uint8_t* a, uint32_t len) {
   unsigned status = a[1];
   unsigned state = a[2];
-  unsigned long delay_ms = (unsigned long)(_io.nowMs() - r.sent_ms);
+  char timing[112];
+  answerTiming(r, timing, sizeof(timing));
   if (_win.op == OP_INFO && len >= INFO_ANSWER_LEN) {
-    logEvent("answer", "INFO status %u state %u after %lu ms; fw %08lx body %02x%02x%02x%02x%02x%02x%02x%02x; "
+    logEvent(event, "INFO status %u state %u; %s; fw %08lx body %02x%02x%02x%02x%02x%02x%02x%02x; "
              "boot %u; staged %u/%u, leaves %u, drops %u",
-             status, state, delay_ms, (unsigned long)readU32(&a[8]), a[12], a[13], a[14], a[15], a[16],
+             status, state, timing, (unsigned long)readU32(&a[8]), a[12], a[13], a[14], a[15], a[16],
              a[17], a[18], a[19], (unsigned)a[24], (unsigned)readU16(&a[30]), (unsigned)readU16(&a[32]),
              (unsigned)readU16(&a[34]), (unsigned)readU16(&a[36]));
     return;
   }
   if (_win.op == OP_DATA && len >= DATA_ANSWER_LEN) {
-    logEvent("answer", "DATA status %u state %u after %lu ms; block %u held %02x written %u; %u present",
-             status, state, delay_ms, (unsigned)readU16(&a[3]), (unsigned)a[5], (unsigned)a[6],
+    logEvent(event, "DATA status %u state %u; %s; block %u held %02x written %u; %u present",
+             status, state, timing, (unsigned)readU16(&a[3]), (unsigned)a[5], (unsigned)a[6],
              (unsigned)readU16(&a[7]));
     return;
   }
   if (_win.op == OP_LEAVES && len >= LEAVES_ANSWER_LEN) {
-    logEvent("answer", "LEAVES status %u state %u after %lu ms; %u leaves received", status, state, delay_ms,
+    logEvent(event, "LEAVES status %u state %u; %s; %u leaves received", status, state, timing,
              (unsigned)readU16(&a[3]));
     return;
   }
   if (_win.op == OP_STATUS && len >= STATUS_ANSWER_FIXED) {
-    logEvent("answer", "STATUS status %u state %u after %lu ms; %u/%u present; bitmap from %u, %u bits; %u drops",
-             status, state, delay_ms, (unsigned)readU16(&a[3]), (unsigned)readU16(&a[5]),
+    logEvent(event, "STATUS status %u state %u; %s; %u/%u present; bitmap from %u, %u bits; %u drops",
+             status, state, timing, (unsigned)readU16(&a[3]), (unsigned)readU16(&a[5]),
              (unsigned)readU16(&a[7]), (unsigned)readU16(&a[9]), (unsigned)readU16(&a[11]));
     return;
   }
-  logEvent("answer", "%s status %u state %u after %lu ms", opName(_win.op), status, state, delay_ms);
+  logEvent(event, "%s status %u state %u; %s", opName(_win.op), status, state, timing);
 }
 
 void OtaSender::handleDataAnswer(const uint8_t* a, uint8_t rstate) {
@@ -1345,45 +1493,83 @@ void OtaSender::concludeRequests() {
     return;
   }
   if (_win.op == OP_STATUS && (OtaPhase)_st.phase == PH_STATUS) {
-    bool all = true;
-    for (uint32_t k = 0; k < _status_ranges; k++) {
-      if (!_status_done[k]) {
-        all = false;
-      }
+    finishStatusRound();
+  }
+}
+
+// Once every range of the STATUS round is answered: the blocks to send, or INFO if all are there.
+void OtaSender::finishStatusRound() {
+  bool all = true;
+  for (uint32_t k = 0; k < _status_ranges; k++) {
+    if (!_status_done[k]) {
+      all = false;
     }
-    if (!all) {
-      return;   // the missing ranges at the next window
+  }
+  if (!all) {
+    return;   // the missing ranges at the next window
+  }
+  _present_count = 0;
+  for (uint32_t b = 0; b < _file.block_count; b++) {
+    if ((_present[b >> 3] >> (b & 7)) & 1) {
+      _present_count++;
     }
-    _present_count = 0;
-    for (uint32_t b = 0; b < _file.block_count; b++) {
-      if ((_present[b >> 3] >> (b & 7)) & 1) {
-        _present_count++;
-      }
-    }
-    _st.blocks_present = (uint16_t)_present_count;
-    _cur_block = nextMissingBlock(0);
-    _cur_held = 0;
-    _probe_next = false;
-    if (_present_count >= _file.block_count) {
-      setPhase(PH_INFO);
-    } else {
-      setPhase(PH_DATA);
-    }
+  }
+  _st.blocks_present = (uint16_t)_present_count;
+  _cur_block = nextMissingBlock(0);
+  _cur_held = 0;
+  _probe_next = false;
+  if (_present_count >= _file.block_count) {
+    setPhase(PH_INFO);
+  } else {
+    setPhase(PH_DATA);
   }
 }
 
 // ---- login --------------------------------------------------------------------------------------
 
-void OtaSender::onLoginResult(bool ok, bool admin) {
-  if (!_have_session || !_win.open || _win.kind != WK_LOGIN) {
-    return;
+bool OtaSender::onLoginResult(bool ok, bool admin) {
+  // The login window stays in _win after it closes, until the next window opens: an answer that
+  // comes after the timeout still finds it.
+  if (!_have_session || _win.kind != WK_LOGIN) {
+    return false;
   }
   if (_win.login_step != LS_WAIT_ANSWER || _win.login_answered) {
-    return;
+    return false;
   }
   _win.login_answered = true;
   _win.login_ok = ok;
   _win.login_admin = admin;
+  if (!_win.open) {
+    useLateLogin(ok, admin);
+    save();
+  }
+  return true;
+}
+
+// A login answer after the login's timeout. A refusal is only logged: the next login shows it.
+// An admin login counts as an answer, and while the session still waits to log in, it goes on
+// as if the answer had come in time. Not after a first login (its answer flooded, so the route
+// needs seeding) nor during the install, whose steps count their own tries.
+void OtaSender::useLateLogin(bool ok, bool admin) {
+  char timing[96];
+  delayText(_win.queued_ms, _win.tx_done, _win.tx_done_ms, timing, sizeof(timing));
+  size_t used = strlen(timing);
+  unsigned long past = (unsigned long)(_io.nowMs() - _win.deadline_ms);
+  snprintf(timing + used, sizeof(timing) - used, ", %lu ms past the timeout", past);
+  logEvent("login", "late answer, %s: %s, %s", timing, ok ? "ok" : "refused", admin ? "admin" : "not admin");
+  if (!ok || !admin) {
+    return;
+  }
+  noteAnswer();
+  OtaPhase p = (OtaPhase)_st.phase;
+  bool waiting = p == PH_LOGIN || p == PH_QUIET_WAIT;
+  bool seeded = _st.logged_in_before && _io.routeIs(_st.route);
+  if (_paused || !waiting || !seeded || _after_login == PH_INSTALL) {
+    logEvent("login", "late answer not used (%s)", phaseText(p));
+    return;
+  }
+  _logged_in = true;
+  setPhase(_after_login);
 }
 
 void OtaSender::tickLogin() {
@@ -1417,11 +1603,10 @@ void OtaSender::tickLogin() {
     }
     recordTimestamp(ts);
     _win.login_step = LS_WAIT_ANSWER;
-    _win.deadline_ms = now + answerTimeoutMs(LOGIN_REQUEST_LEN, LOGIN_ANSWER_LEN);
-    if (!_st.logged_in_before) {
-      _win.deadline_ms += FLOOD_ANSWER_EXTRA_MS;
-    }
-    _win.next_send_ms = now;   // the login's send time, for its answer's delay
+    // The timeout counts from the TX done (onTxDone); until then, a deadline for a slow start.
+    _win.deadline_ms = now + TX_DONE_WAIT_MS + loginTimeoutMs();
+    _win.queued_ms = now;
+    _win.tx_done = false;
     char rt[48];
     routeText(_st.route, rt, sizeof(rt));
     logEvent("login", "#%lu sent along %s; ts %lu; for %s", (unsigned long)_st.windows_sent, rt, (unsigned long)ts,
@@ -1430,8 +1615,10 @@ void OtaSender::tickLogin() {
   }
   if (_win.login_step == LS_WAIT_ANSWER) {
     if (_win.login_answered) {
-      logEvent("login", "answered after %lu ms: %s, %s", (unsigned long)(now - _win.next_send_ms),
-               _win.login_ok ? "ok" : "refused", _win.login_admin ? "admin" : "not admin");
+      char timing[96];
+      delayText(_win.queued_ms, _win.tx_done, _win.tx_done_ms, timing, sizeof(timing));
+      logEvent("login", "answered %s: %s, %s", timing, _win.login_ok ? "ok" : "refused",
+               _win.login_admin ? "admin" : "not admin");
       if (!_win.login_ok) {
         stop(STOP_LOGIN_REFUSED);
         return;
@@ -1524,25 +1711,72 @@ void OtaSender::sendCliCommand(const char* command) {
   recordTimestamp(ts);
   uint32_t now = _io.nowMs();
   logEvent("cli", "sent '%s'; ts %lu", text, (unsigned long)ts);
-  _win.deadline_ms = now + answerTimeoutMs(CLI_REQUEST_LEN, CLI_ANSWER_LEN) + CLI_EXTRA_MS;
+  // The timeout counts from the TX done (onTxDone); until then, a deadline for a slow start.
+  _win.deadline_ms = now + TX_DONE_WAIT_MS + cliTimeoutMs();
+  _win.queued_ms = now;
+  _win.tx_done = false;
   _next_window_ms = now + INSTALL_GAP_MS;
   _cli_reply[0] = 0;
 }
 
 bool OtaSender::onCliReply(const char* text) {
-  if (!_have_session || !_win.open || _win.kind != WK_CLI || text == NULL) {
+  // The CLI window stays in _win after it closes, until the next window opens: a reply that comes
+  // after the timeout still finds it.
+  if (!_have_session || _win.kind != WK_CLI || text == NULL) {
     return false;
   }
   size_t plen = strlen(_cli_prefix);
   if (plen == 0 || strncmp(text, _cli_prefix, plen) != 0) {
     return false;
   }
+  if (_win.cli_answered) {
+    return true;   // a duplicate
+  }
   snprintf(_cli_reply, sizeof(_cli_reply), "%s", text + plen);
-  logEvent("cli", "reply '%s'", _cli_reply);
   _win.cli_answered = true;
+  char timing[96];
+  delayText(_win.queued_ms, _win.tx_done, _win.tx_done_ms, timing, sizeof(timing));
+  if (!_win.open) {
+    logEvent("cli", "late reply '%s', %s", _cli_reply, timing);
+    useLateCliReply();
+    save();
+    return true;
+  }
+  logEvent("cli", "reply '%s', %s", _cli_reply, timing);
   noteAnswer();
   closeWindow();
   return true;
+}
+
+// A CLI reply after its timeout. The install step has already taken the timeout as no reply, so
+// the reply is used where it changes the next step: an `ota install` that the repeater accepted
+// (after its restart, `ver` rather than `ota install` again), or the `ver` the step still waits
+// to send again.
+void OtaSender::useLateCliReply() {
+  noteAnswer();
+  if ((OtaPhase)_st.phase != PH_INSTALL || _paused) {
+    return;
+  }
+  InstallStep step = (InstallStep)_st.install_step;
+  bool accepted = startsWith(_cli_reply, "OK") || startsWith(_cli_reply, "Err - already installing");
+  if (step == INS_WAIT_REBOOT && _st.install_next == INS_SEND && accepted) {
+    _st.install_ok_seen = 1;
+    _st.install_next = INS_SEND_VER;
+    logEvent("cli", "late reply used: `ver` after the restart");
+    return;
+  }
+  bool ver_sent = step == INS_SEND_VER && _install_tries > 0;
+  if (ver_sent && startsWith(_cli_reply, "v")) {
+    size_t keep = strlen(_cli_reply);
+    if (keep > VERSION_TEXT_LEN - 1) {
+      keep = VERSION_TEXT_LEN - 1;
+    }
+    memcpy(_st.installed_version, _cli_reply, keep);
+    _st.installed_version[keep] = '\0';
+    _st.install_step = INS_NONE;
+    logEvent("cli", "late reply used: the version");
+    setPhase(PH_INSTALLED);
+  }
 }
 
 void OtaSender::concludeCli() {

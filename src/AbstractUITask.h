@@ -157,6 +157,12 @@ public:
     (void)contact; (void)tag; (void)data; (void)len;
     return false;
   }
+  /** A packet of ours to the repeater of a running firmware update has left the radio
+   *  (sent = true) or failed to (sent = false). The update's answer timeouts count from here.
+   *  payload_type is the packet's (REQ, ANON_REQ, TXT_MSG or PATH). Default: ignored. */
+  virtual void onOtaTxDone(uint8_t payload_type, bool sent) {
+    (void)payload_type; (void)sent;
+  }
   /** Admin-login finished. `success=true` means the repeater accepted the
    *  password and added us to its ACL; `perms` is the granted permission
    *  bitmask (e.g. PERM_ACL_ADMIN | PERM_ACL_GUEST). On `success=false` the

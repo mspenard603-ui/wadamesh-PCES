@@ -376,9 +376,6 @@ bool otaOnLoginResult(const ContactInfo& contact, bool success, uint8_t perms) {
     return false;
   }
   pces_ota::OtaSender* s = s_ota->sender;
-  if (s->phase() != pces_ota::PH_LOGIN || !s->windowOpen()) {
-    return false;
-  }
   // Admin: the login's permission byte, or the ACL role a LOGIN_OK of the new format carries.
   bool admin = perms == 1;
   const MyMesh::UiLoginInfo& li = the_mesh.uiLastLoginInfo();
@@ -387,8 +384,38 @@ bool otaOnLoginResult(const ContactInfo& contact, bool success, uint8_t perms) {
       admin = true;
     }
   }
-  s->onLoginResult(success, admin);
-  return true;
+  // The sender takes it while its login awaits an answer, also after the login's timeout.
+  return s->onLoginResult(success, admin);
+}
+
+// A packet to the repeater left the radio: the sender's answer timer starts. A failed send is
+// only logged; the sender's own timeout covers it.
+void otaOnTxDone(uint8_t payload_type, bool sent) {
+  if (!s_ota || !s_ota->sender || !s_ota_io) {
+    return;
+  }
+  pces_ota::TxKind kind;
+  const char* name;
+  if (payload_type == PAYLOAD_TYPE_REQ) {
+    kind = pces_ota::TX_REQUEST;
+    name = "request";
+  } else if (payload_type == PAYLOAD_TYPE_ANON_REQ) {
+    kind = pces_ota::TX_LOGIN;
+    name = "login";
+  } else if (payload_type == PAYLOAD_TYPE_TXT_MSG) {
+    kind = pces_ota::TX_CLI;
+    name = "cli";
+  } else if (payload_type == PAYLOAD_TYPE_PATH) {
+    kind = pces_ota::TX_PATH;
+    name = "path seed";
+  } else {
+    return;   // an ACK or other traffic to the repeater: not the session's
+  }
+  if (!sent) {
+    s_ota_io->logLine("tx_failed", name);
+    return;
+  }
+  s_ota->sender->onTxDone(kind);
 }
 
 bool otaOnCliReply(const ContactInfo& contact, const char* text) {
@@ -1262,6 +1289,7 @@ static bool pcesOtaOnLoginResult(const ContactInfo& c, bool ok, uint8_t perms) {
   return otaOnLoginResult(c, ok, perms);
 }
 static bool pcesOtaOnCliReply(const ContactInfo& c, const char* text) { return otaOnCliReply(c, text); }
+static void pcesOtaOnTxDone(uint8_t payload_type, bool sent) { otaOnTxDone(payload_type, sent); }
 static bool pcesOtaGuardsRepeater(const uint8_t* pub) {
   if (!otaSessionRunning()) {
     return false;
@@ -1274,6 +1302,7 @@ static bool pcesOtaGuardsRepeater(const uint8_t* pub) {
 static bool pcesOtaOnAnswer(const ContactInfo&, uint32_t, const uint8_t*, size_t) { return false; }
 static bool pcesOtaOnLoginResult(const ContactInfo&, bool, uint8_t) { return false; }
 static bool pcesOtaOnCliReply(const ContactInfo&, const char*) { return false; }
+static void pcesOtaOnTxDone(uint8_t, bool) {}
 static bool pcesOtaGuardsRepeater(const uint8_t*) { return false; }
 
 #endif

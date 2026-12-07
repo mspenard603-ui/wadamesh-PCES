@@ -635,6 +635,7 @@ public:
   void onRegionListReply(const ContactInfo& contact, const uint8_t* data, size_t len) override;
   void onBinaryReply(const ContactInfo& contact, const uint8_t* data, size_t len) override;
   bool onOtaAnswer(const ContactInfo& contact, uint32_t tag, const uint8_t* data, size_t len) override;
+  void onOtaTxDone(uint8_t payload_type, bool sent) override;
   void onAdminLoginResult(const ContactInfo& contact, bool success, uint8_t perms) override;
   void onServerClock(const ContactInfo& contact, uint32_t server_epoch) override;
   void onAdminCommandReply(const ContactInfo& contact, const char* text) override;

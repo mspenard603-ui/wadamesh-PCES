@@ -251,6 +251,15 @@ public:
   }
 };
 
+// What the radio has just sent to the repeater, for OtaSender::onTxDone: told apart by the
+// packet's payload type.
+enum TxKind : uint8_t {
+  TX_REQUEST = 0,   // a binary request (REQ)
+  TX_LOGIN,         // the admin login (ANON_REQ)
+  TX_CLI,           // a CLI command (TXT_MSG)
+  TX_PATH,          // a path seed (PATH)
+};
+
 class OtaSender {
 public:
   explicit OtaSender(OtaSenderIo& io);
@@ -279,11 +288,16 @@ public:
   // Call often (every 50..250 ms).
   void tick();
 
-  // An answer from the repeater: its tag and the bytes after it. False if it isn't ours.
+  // A packet of ours to the repeater has left the radio (the radio's TX done). The answer
+  // timeout counts from here.
+  void onTxDone(TxKind kind);
+
+  // An answer from the repeater: its tag and the bytes after it. False if it isn't ours. An
+  // answer that comes after its window timed out still counts (a late answer).
   bool onAnswer(uint32_t tag, const uint8_t* data, uint32_t len);
 
-  // The result of our admin login (perms: admin or not).
-  void onLoginResult(bool ok, bool admin);
+  // The result of our admin login (perms: admin or not). False if no login of ours awaits it.
+  bool onLoginResult(bool ok, bool admin);
 
   // A CLI reply from the repeater. False if it isn't an answer to ours.
   bool onCliReply(const char* text);
@@ -308,7 +322,9 @@ public:
 
   // Pacing, public for the screen and the tests.
   uint32_t requestSpacingMs(uint32_t request_len);
-  uint32_t answerTimeoutMs(uint32_t request_len, uint32_t answer_len);
+  // The answer timeout of a request of this length, counted from its TX done. The answer leg is
+  // the largest answer (a full STATUS), whatever the request asks.
+  uint32_t answerTimeoutMs(uint32_t request_len);
   uint32_t windowIntervalMs() const;
 
   // The last CLI reply text, for the screen.
@@ -329,7 +345,9 @@ private:
     bool sent;
     bool answered;
     uint32_t tag;
-    uint32_t sent_ms;        // when it went out, for the answer's delay in the log
+    uint32_t queued_ms;      // when it was handed to the radio
+    bool tx_done;            // the radio has reported it sent
+    uint32_t tx_done_ms;     // when it left the radio
   };
 
   struct Window {
@@ -339,7 +357,7 @@ private:
     uint8_t count;
     uint8_t next;            // next request to send
     uint32_t next_send_ms;
-    uint32_t deadline_ms;    // 0 while sending
+    uint32_t deadline_ms;    // 0 while sending; kept after the close, to tell how late an answer is
     bool any_answer;
     Request req[MAX_REQUESTS_PER_WINDOW];
 
@@ -348,6 +366,11 @@ private:
     bool login_answered;
     bool login_ok;
     bool login_admin;
+
+    // The login or CLI command of the window: when it was queued and when it left the radio.
+    uint32_t queued_ms;
+    bool tx_done;
+    uint32_t tx_done_ms;
 
     // CLI window.
     bool cli_answered;
@@ -362,7 +385,9 @@ private:
 #endif
       ;
   void logWindowPlan();
-  void logAnswer(const Request& r, const uint8_t* data, uint32_t len);
+  void logAnswer(const char* event, const Request& r, const uint8_t* data, uint32_t len);
+  void answerTiming(const Request& r, char* out, size_t size);
+  void delayText(uint32_t queued_ms, bool tx_done, uint32_t tx_done_ms, char* out, size_t size);
   OtaSenderState _st;
   MotaInfo _file;
   bool _have_session;
@@ -412,6 +437,14 @@ private:
   void sendDue();
   void closeWindow();
   void concludeRequests();
+  void finishStatusRound();
+  void useAnswer(Request* match, const uint8_t* data, uint32_t len);
+  void useLateAnswer(Request* match, const uint8_t* data, uint32_t len);
+  void useLateLogin(bool ok, bool admin);
+  void useLateCliReply();
+  void noteRequestTxDone(uint32_t now);
+  uint32_t loginTimeoutMs();
+  uint32_t cliTimeoutMs();
   void concludeCli();
   void noteAnswer();
   void noteAbortUnanswered();

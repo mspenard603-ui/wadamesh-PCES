@@ -295,7 +295,15 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
 - **Pacing.**
   - Windows per hour: 6 by default, settable to any divisor of 60.
   - Requests in a window are spaced `min(relays + 1, 3) x (airtime + 5 x airtime x 0.3) x 2`.
-  - Answer timeouts follow the spec.
+  - Answer timeout: `(relays + 1) x hop(request) + 0.3 s + (relays + 1) x hop(answer) + 3 s`, with
+    hop(answer) for the largest answer (a full STATUS, 141 bytes) whatever was asked, as the spec
+    and Commsol do. It counts from the radio's TX done (MeshCore's `logTx`), not from the
+    queueing; if the radio doesn't report one, from 10 s after the queueing.
+  - A late answer still counts. The window's requests are kept after its timeout until the next
+    window opens; an answer that comes in that time finds its request by the tag. It counts as an
+    answer (no unanswered window, and a quiet rest it would have started is called off), and the
+    next window is planned from it. A late admin login answer likewise lets the session go on
+    logged in, and a late reply to `ota install` or `ver` is used by the install steps.
   - From 2 s before a window until its answer, this device's own adverts, signal probe, polls,
     room keep-alives and DM retries wait. ACKs, and messages and app commands the user sends, are
     not held.
@@ -321,8 +329,10 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
 - **Log.** Each session event is appended to `/OTA/ota_log.csv` on the SD card (`utc, unix,
   uptime_ms, event, detail`): start, resume, pause and the repeater's name; every login (route,
   timestamp, answer delay), PATH packet and window (the op, or the block and its fragments, and
-  whether it is a probe); every request (size, timestamp) and answer (status, the repeater's state,
-  delay, and what INFO, LEAVES, STATUS or DATA report); unanswered windows, quiet rests, route
+  whether it is a probe); every request (size, timestamp), its TX done (`tx_done`: how long it waited
+  in the radio's queue; `tx_failed` if the radio gave up), and its answer (status, the repeater's
+  state, the time since TX done and since queueing, and what INFO, LEAVES, STATUS or DATA report;
+  `late_answer` with how far past the timeout); unanswered windows, quiet rests, route
   changes, phase changes, stops, and the install's CLI commands and replies. Past 512 KB it moves
   to `ota_log.old.csv`.
 - **Abort.** **Abort on the repeater** sends ABORT after a confirmation. It isn't held to the
@@ -366,7 +376,10 @@ flashed mid-run with the logging build and resumed; the session log covers the r
 Route P was `F7C3` (one relay, 2-byte hashes) throughout. Answer delays through the relay: login
 1.6 to 3.0 s, STATUS 1.3 s, DATA 2.7 s, INFO 4.3 s; spacing between DATA fragments 4.0 s after a
 68-byte fragment, 5.8 s after a full one. One INFO went unanswered within its 6.1 s timeout and the
-next was answered after 4.3 s: INFO through a relay is the closest margin seen. The install took
+next was answered after 4.3 s: INFO through a relay is the closest margin seen. The spec then
+changed (PCES-Firmware `cae2987`): the timeout takes the largest answer (7.4 s over one relay at
+SF7 / 62.5 kHz), counts from TX done, and a late answer still counts. Those changes are in, and the
+log now separates queueing from time on air; not yet run on air. The install took
 3 min 6 s: `ota install` answered OK in 3 s, the 2-minute reboot wait, a login (1.6 s), a `ver`
 without a reply, and a second `ver` answered in 1.9 s.
 

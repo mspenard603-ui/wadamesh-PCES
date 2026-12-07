@@ -74973,6 +74973,10 @@ bool UITask::onOtaAnswer(const ContactInfo& contact, uint32_t tag, const uint8_t
   return pcesOtaOnAnswer(contact, tag, data, len);   // a firmware-update answer (PcesOtaApp.h)
 }
 
+void UITask::onOtaTxDone(uint8_t payload_type, bool sent) {
+  pcesOtaOnTxDone(payload_type, sent);   // a firmware-update packet left the radio (PcesOtaApp.h)
+}
+
 void UITask::onBinaryReply(const ContactInfo& contact, const uint8_t* data, size_t len) {
   if (pcesOnBinaryReply(contact, data, len)) return;   // a PCES answer (PcesApp.h)
   raOnBinaryReply(contact, data, len);   // otherwise only the repeater admin app sends these

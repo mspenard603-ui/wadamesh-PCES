@@ -2197,9 +2197,22 @@ void MyMesh::companionRetryStart(const mesh::Packet* packet,
   }
 }
 
+// A packet from us to the repeater of a running firmware update: its payload starts with the
+// repeater's hash, then ours (for ANON_REQ, our whole public key).
+bool MyMesh::isOtaPacket(const mesh::Packet* packet) const {
+  if (!_ota_protect_on || packet->payload_len < 2) {
+    return false;
+  }
+  return packet->payload[0] == _ota_protect[0] && packet->payload[1] == self_id.pub_key[0];
+}
+
 void MyMesh::logTx(mesh::Packet* packet, int len) {
   (void)len;
   if (!packet) return;
+
+  if (_ui && isOtaPacket(packet)) {
+    _ui->onOtaTxDone(packet->getPayloadType(), true);
+  }
 
   uint8_t packet_key[MAX_HASH_SIZE];
   packet->calculatePacketHash(packet_key);
@@ -2235,6 +2248,10 @@ void MyMesh::logTx(mesh::Packet* packet, int len) {
 void MyMesh::logTxFail(mesh::Packet* packet, int len) {
   (void)len;
   if (!packet) return;
+
+  if (_ui && isOtaPacket(packet)) {
+    _ui->onOtaTxDone(packet->getPayloadType(), false);
+  }
 
   for (int i = 0; i < COMPANION_RETRY_SLOTS; i++) {
     CompanionRetrySlot& slot = _companion_retries[i];

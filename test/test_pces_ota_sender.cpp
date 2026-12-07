@@ -220,7 +220,7 @@ static bool chance(double p) {
 
 struct Delivery {
   uint32_t at_ms;
-  int kind;          // 0 answer, 1 login result, 2 CLI reply
+  int kind;          // 0 answer, 1 login result, 2 CLI reply, 3 TX done (tag: the TxKind)
   uint32_t tag;
   std::vector<uint8_t> data;
   bool ok;
@@ -275,6 +275,13 @@ public:
   bool drop_next_answer;
   bool drop_cli_replies;
 
+  // Timing: when the radio reports TX done (or never), and when answers come back, counted from
+  // the send.
+  bool tx_reports;
+  uint32_t tx_delay_ms;
+  uint32_t answer_delay_ms;
+  uint32_t login_delay_ms;
+
   SimIo()
       : ms(0), clock_offset(0), last_unique(0), file(NULL), file_fails(false),
         contact_route_known(true), have_saved(false), sender(NULL), fresh_answer(ROUTE_KEEP),
@@ -282,7 +289,8 @@ public:
         rep_knows_us(false), rep_route_known(false), rep_admin_password_ok(true),
         rep_guest_only(false), rep_install_done(false), rep_fw_version(0x01120000),
         replay_drops(0), floods(0), requests(0), fragments_sent(0), logins(0), seeds(0),
-        cli_sent(0), force_flood_next(false), drop_next_answer(false), drop_cli_replies(false) {
+        cli_sent(0), force_flood_next(false), drop_next_answer(false), drop_cli_replies(false),
+        tx_reports(true), tx_delay_ms(200), answer_delay_ms(800), login_delay_ms(1500) {
     memset(&contact_route, 0, sizeof(contact_route));
     contact_route.hops = 1;
     contact_route.hash_size = 1;
@@ -356,12 +364,26 @@ public:
     queue.push_back(d);
   }
 
+  // The radio's TX done for a packet just queued.
+  void reportTx(TxKind kind) {
+    if (!tx_reports) {
+      return;
+    }
+    Delivery d;
+    d.kind = 3;
+    d.tag = kind;
+    d.ok = true;
+    d.admin = false;
+    deliver(tx_delay_ms, d);
+  }
+
   SendResult sendPathSeed() override {
     SendResult r = checkSend();
     if (r != SEND_DIRECT) {
       return r;
     }
     seeds++;
+    reportTx(TX_PATH);
     if (!repeater_silent && !chance(loss_out) && rep_knows_us) {
       rep_route_known = true;
     }
@@ -374,6 +396,7 @@ public:
       return r;
     }
     logins++;
+    reportTx(TX_LOGIN);
     uint32_t t = uniqueTime();
     ts = uniqueTime();   // as the device does: a value at least as new as the login's
     if (repeater_silent || chance(loss_out)) {
@@ -397,7 +420,7 @@ public:
       d.tag = 0;
     }
     if (!chance(loss_back)) {
-      deliver(1500, d);
+      deliver(login_delay_ms, d);
     }
     return r;
   }
@@ -408,6 +431,7 @@ public:
       return r;
     }
     requests++;
+    reportTx(TX_REQUEST);
     if (data[1] == OP_DATA) {
       fragments_sent++;
     }
@@ -445,7 +469,7 @@ public:
     d.kind = 0;
     d.tag = tag;
     d.data.assign(out, out + n);
-    deliver(800, d);
+    deliver(answer_delay_ms, d);
     return r;
   }
 
@@ -455,6 +479,7 @@ public:
       return r;
     }
     cli_sent++;
+    reportTx(TX_CLI);
     cli_log.push_back(text);
     uint32_t t = uniqueTime();
     ts = uniqueTime();
@@ -524,6 +549,15 @@ public:
     return n;
   }
 
+  bool logContains(const char* text) const {
+    for (size_t i = 0; i < log.size(); i++) {
+      if (log[i].find(text) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Advance the simulation by one step.
   void step(uint32_t dt) {
     ms += dt;
@@ -542,8 +576,10 @@ public:
             contact_route.path[0] = 0x77;
           }
           sender->onLoginResult(d.ok, d.admin);
-        } else {
+        } else if (d.kind == 2) {
           sender->onCliReply(d.text.c_str());
+        } else {
+          sender->onTxDone((TxKind)d.tag);
         }
       } else {
         i++;
@@ -720,9 +756,10 @@ static void testPacing() {
   // DATA of 137 bytes over one relay: (137 + 4) -> 144 + 16 + 1 = 161 bytes; airtime 191 ms here.
   // hop = 191 + 5 x 191 x 0.3 = 191 + 286 = 477; spacing = min(2, 3) x 477 x 2 = 1908.
   CHECK(s.requestSpacingMs(137) == 1908);
-  // Answer of 9 bytes: (9 + 4) -> 16 + 16 + 1 = 33 bytes, airtime 63, hop 63 + 94 = 157.
-  // Timeout = 2 x 477 + 300 + 2 x 157 + 3000 = 4568.
-  CHECK(s.answerTimeoutMs(137, 9) == 4568);
+  // The answer leg is the largest answer, a full STATUS of 141 bytes, whatever was asked:
+  // (141 + 4) -> 160 + 16 + 1 = 177 bytes, airtime 207, hop 207 + 310 = 517.
+  // Timeout = 2 x 477 + 300 + 2 x 517 + 3000 = 5288.
+  CHECK(s.answerTimeoutMs(137) == 5288);
   CHECK(s.windowIntervalMs() == 600000);
   s.setWindowsPerHour(7);   // not a divisor of 60: refused
   CHECK(s.windowIntervalMs() == 600000);
@@ -769,6 +806,11 @@ static void testCleanTransfer() {
   CHECK(io.logCount("login,") == 2);   // sent, answered
   CHECK(io.logCount("path_seed,") == 1);
   CHECK(io.logCount("answer,DATA status 0") == 40);
+  // A TX done per packet (requests, the login, the seed), and the answers timed from it.
+  CHECK(io.logCount("tx_done,") == io.requests + 2);
+  CHECK(io.logContains("ms after TX done"));
+  CHECK(!io.logContains("no TX done seen"));
+  CHECK(io.logCount("late_answer,") == 0);
   for (size_t i = 0; i < io.log.size(); i++) {
     CHECK(io.log[i].find('\n') == std::string::npos);
   }
@@ -777,6 +819,144 @@ static void testCleanTransfer() {
       printf("  log: %s\n", io.log[i].c_str());
     }
   }
+}
+
+// Runs until the log has at least `count` lines starting with prefix, or the time runs out.
+static void runUntilLogged(SimIo& io, uint32_t limit_ms, const char* prefix, int count) {
+  uint32_t end = io.ms + limit_ms;
+  while ((int32_t)(io.ms - end) < 0 && io.logCount(prefix) < count) {
+    io.step(100);
+  }
+}
+
+// The answer timer starts at the request's TX done, not when it was queued: a radio that takes
+// long to send (a busy channel) doesn't make answers late.
+static const uint32_t INFO_REQUEST_LEN = 1 + 1 + MOTA_MID_LEN;
+
+static void testTimerFromTxDone() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(3 * 1024 + 300, 10, MOTA_CODEC_FULL, NULL, 5, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  // Every packet leaves the radio 4 s after it was queued; the answer comes 500 ms before the
+  // shortest timeout (INFO's) counted from there, so past any timeout counted from the queueing.
+  io.tx_delay_ms = 4000;
+  io.answer_delay_ms = 4000 + s.answerTimeoutMs(INFO_REQUEST_LEN) - 500;
+  s.resume();
+  runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(stagedEquals(io, m));
+  CHECK(io.logCount("late_answer,") == 0);
+  CHECK(io.logCount("no_answer,") == 0);
+}
+
+// The radio never reports TX done: the timer starts a while after the queueing instead.
+static void testNoTxDoneReports() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(3 * 1024 + 300, 10, MOTA_CODEC_FULL, NULL, 6, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  io.tx_reports = false;
+  s.resume();
+  runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(stagedEquals(io, m));
+  CHECK(io.logCount("tx_done,") == 0);
+  CHECK(io.logContains("no TX done seen"));
+  CHECK(io.logCount("no_answer,") == 0);
+}
+
+// Every answer comes after its timeout (a slow relay): each still counts, the next window is
+// planned from it, and the transfer completes without a quiet rest.
+static void testLateAnswers() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(5 * 1024 + 300, 10, MOTA_CODEC_FULL, NULL, 8, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  io.answer_delay_ms = io.tx_delay_ms + s.answerTimeoutMs(MAX_REQUEST_LEN) + 5000;
+  s.resume();
+  runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(stagedEquals(io, m));
+  CHECK(io.logCount("late_answer,") > 0);
+  CHECK(io.logContains("ms past the timeout"));
+  CHECK(!io.logContains("not used"));
+  CHECK(!io.logContains("quiet rest"));
+  CHECK(s.state().quiet_windows == 0);
+  // Every block once: the late DATA answers moved the transfer on, no window was sent again.
+  CHECK(io.fragments_sent == 5 * 8 + 3);
+}
+
+// Two windows without an answer, then a third whose answer comes late: the quiet rest the third
+// timeout started is called off, and the transfer goes on from that answer.
+static void testLateAnswerCancelsQuietRest() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(9 * 1024 + 300, 10, MOTA_CODEC_FULL, NULL, 9, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  s.resume();
+  runUntil(io, s, 3600 * 1000u, PH_DATA, PH_DATA);
+  CHECK(s.phase() == PH_DATA);
+  runUntilLogged(io, 3600 * 1000u, "answer,DATA", 2);
+  io.repeater_silent = true;
+  runUntilLogged(io, 3600 * 1000u, "no_answer,", 2);
+  CHECK(io.logCount("no_answer,") == 2);
+  io.repeater_silent = false;
+  io.answer_delay_ms = io.tx_delay_ms + s.answerTimeoutMs(MAX_REQUEST_LEN) + 5000;
+  runUntilLogged(io, 3600 * 1000u, "late_answer,DATA", 1);
+  CHECK(io.logCount("no_answer,") == 3);
+  CHECK(io.logContains("the quiet rest is called off"));
+  CHECK(s.phase() == PH_DATA);
+  io.answer_delay_ms = 800;
+  int logins = io.logins;
+  runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(stagedEquals(io, m));
+  CHECK(io.logins == logins);   // no new login: the session stayed logged in
+}
+
+// A login answer after the login's timeout: the session goes on logged in, without a second login.
+static void testLateLogin() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(3 * 1024 + 300, 10, MOTA_CODEC_FULL, NULL, 10, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  s.resume();
+  runUntil(io, s, 3600 * 1000u, PH_DATA, PH_DATA);
+  CHECK(s.phase() == PH_DATA);
+  // A pause and resume: the next login is a known one, with the plain timeout.
+  s.pause();
+  io.login_delay_ms = io.tx_delay_ms + s.answerTimeoutMs(MAX_REQUEST_LEN) + 5000;
+  s.resume();
+  runUntilLogged(io, 3600 * 1000u, "login,late answer", 1);
+  CHECK(io.logContains("ms past the timeout"));
+  CHECK(!io.logContains("late answer not used"));
+  CHECK(io.logins == 2);
+  io.login_delay_ms = 1500;
+  runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(stagedEquals(io, m));
+  CHECK(io.logins == 2);
 }
 
 // Lossy air both ways, a repeater reboot in the middle, a sender restart in the middle.
@@ -1367,6 +1547,11 @@ int main(int argc, char** argv) {
   testFileChecks();
   testPacing();
   testCleanTransfer();
+  testTimerFromTxDone();
+  testNoTxDoneReports();
+  testLateAnswers();
+  testLateAnswerCancelsQuietRest();
+  testLateLogin();
   testProbe();
   testStops();
   testQuietAndDay();
