@@ -610,10 +610,23 @@ void otaBudgetCb(lv_event_t* e) {
   }
 }
 
+// The admin password the Repeater admin app saved for this repeater ("Remember"), when the one here
+// is empty. Looked up each time, so one saved after the repeater was chosen here is found too.
+void otaFillSavedPassword() {
+  if (s_ota_io->password[0] != 0) {
+    return;
+  }
+  char saved[TOUCH_REPEATER_PW_LEN];
+  if (touchPrefsGetRepeaterPassword(s_ota_io->pub, saved, sizeof(saved)) > 0) {
+    snprintf(s_ota_io->password, sizeof(s_ota_io->password), "%s", saved);
+  }
+}
+
 void otaTakePassword() {
   if (s_ota_pw_ta) {
     snprintf(s_ota_io->password, sizeof(s_ota_io->password), "%s", lv_textarea_get_text(s_ota_pw_ta));
   }
+  otaFillSavedPassword();
 }
 
 void otaStartCb(lv_event_t* e) {
@@ -866,9 +879,17 @@ void otaRenderRouteRows(lv_obj_t* card, ContactInfo* c) {
 }
 
 void otaRenderPassword(lv_obj_t* card) {
+  otaFillSavedPassword();
   s_ota_pw_ta = setField(card, "Admin password", "Up to 15 characters", 15);
   lv_textarea_set_password_mode(s_ota_pw_ta, true);
   lv_textarea_set_text(s_ota_pw_ta, s_ota_io->password);
+  char saved[TOUCH_REPEATER_PW_LEN];
+  const bool have_saved = touchPrefsGetRepeaterPassword(s_ota_io->pub, saved, sizeof(saved)) > 0;
+  if (have_saved && strcmp(saved, s_ota_io->password) == 0) {
+    setNote(card, "The password the Repeater admin app saved.", SET_TONE_INFO);
+  } else if (!have_saved && s_ota_io->password[0] == 0) {
+    setNote(card, "None saved: type it, or log in once from the Repeater admin app with Remember ticked.");
+  }
 }
 
 void otaRenderBudget(lv_obj_t* card) {
