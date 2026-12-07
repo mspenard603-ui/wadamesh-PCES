@@ -318,7 +318,9 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
     `ver`.
   - On no answer: it waits, logs in, and sends `ota install` again.
   - On `Err - nothing complete staged`: an earlier install ran; it logs in and sends `ver`.
-- **Abort.** **Abort on the repeater** sends ABORT after a confirmation.
+- **Abort.** **Abort on the repeater** sends ABORT after a confirmation. It isn't held to the
+  budget: when not logged in, the login goes first, and every try (login or ABORT) is 30 s after
+  the last. Three unanswered tries stop the session; then use `ota abort` at the repeater.
 - **While a session runs, other logins to that repeater from this device are refused.** This
   covers the Repeater admin app, PCES, Ping and Telemetry: a guest login would take the session's
   admin rights, and a flooded one resets the repeater's route back to us.

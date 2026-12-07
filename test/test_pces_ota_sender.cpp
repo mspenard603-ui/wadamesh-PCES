@@ -938,6 +938,70 @@ static void testStops() {
     CHECK(io.rx->state() == PCES_OTA_IDLE);
   }
   {
+    // Abort mid-transfer at the default budget: done within a couple of minutes, not windows.
+    SimIo io;
+    OtaSender s(io);
+    io.sender = &s;
+    Mota m = makeMota(8 * 1024, 10, MOTA_CODEC_FULL, NULL, 2, false);
+    io.file = &m.bytes;
+    MotaInfo info;
+    CHECK(check(m.bytes, info) == MOTA_OK);
+    CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 6));
+    s.resume();
+    runUntil(io, s, 120 * 60 * 1000u, PH_DATA, PH_DATA);
+    CHECK(s.phase() == PH_DATA);
+    // Into the middle of a window: the abort waits only for it to close.
+    io.step(100);
+    uint32_t asked = io.ms;
+    s.abort();
+    runUntil(io, s, 3 * 60 * 1000u, PH_STOPPED, PH_STOPPED);
+    CHECK(s.stopReason() == STOP_ABORTED);
+    CHECK(io.ms - asked < 2 * 60 * 1000u);
+    CHECK(io.rx->state() == PCES_OTA_IDLE);
+  }
+  {
+    // Abort from a paused session (not logged in): the login, then ABORT 30 s later, not a window later.
+    SimIo io;
+    OtaSender s(io);
+    io.sender = &s;
+    Mota m = makeMota(8 * 1024, 10, MOTA_CODEC_FULL, NULL, 2, false);
+    io.file = &m.bytes;
+    MotaInfo info;
+    CHECK(check(m.bytes, info) == MOTA_OK);
+    CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 6));
+    s.resume();
+    runUntil(io, s, 120 * 60 * 1000u, PH_DATA, PH_DATA);
+    s.pause();
+    for (int i = 0; i < 100; i++) {
+      io.step(100);
+    }
+    uint32_t asked = io.ms;
+    s.abort();
+    runUntil(io, s, 15 * 60 * 1000u, PH_STOPPED, PH_STOPPED);
+    CHECK(s.stopReason() == STOP_ABORTED);
+    CHECK(io.ms - asked < 2 * 60 * 1000u);
+    CHECK(io.rx->state() == PCES_OTA_IDLE);
+  }
+  {
+    // Abort with the repeater silent: three tries 30 s apart, then stopped, no quiet rest.
+    SimIo io;
+    OtaSender s(io);
+    io.sender = &s;
+    Mota m = makeMota(8 * 1024, 10, MOTA_CODEC_FULL, NULL, 2, false);
+    io.file = &m.bytes;
+    MotaInfo info;
+    CHECK(check(m.bytes, info) == MOTA_OK);
+    CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 6));
+    s.resume();
+    runUntil(io, s, 120 * 60 * 1000u, PH_DATA, PH_DATA);
+    io.repeater_silent = true;
+    uint32_t asked = io.ms;
+    s.abort();
+    runUntil(io, s, 10 * 60 * 1000u, PH_STOPPED, PH_STOPPED);
+    CHECK(s.stopReason() == STOP_ABORT_UNANSWERED);
+    CHECK(io.ms - asked < 4 * 60 * 1000u);
+  }
+  {
     // No route stored: nothing is sent, the session stops.
     SimIo io;
     OtaSender s(io);

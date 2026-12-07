@@ -397,6 +397,7 @@ private:
   void concludeRequests();
   void concludeCli();
   void noteAnswer();
+  void noteAbortUnanswered();
   void noteQuietWindow();
   bool handleSendResult(SendResult r);
   void recordTimestamp(uint32_t ts);

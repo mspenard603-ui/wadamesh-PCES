@@ -63,6 +63,8 @@ const uint32_t CLOCK_BEHIND_LIMIT_S = 3600;
 
 // The install (section 7): the operator's steps, paced by these gaps instead of the budget.
 const uint32_t INSTALL_GAP_MS = 30000;
+// The operator's abort isn't held to the budget either: its login and ABORT tries are this far apart.
+const uint32_t ABORT_GAP_MS = 30000;
 const uint32_t INSTALL_REBOOT_WAIT_MS = 120000;
 const uint8_t INSTALL_TRIES = 3;
 
@@ -545,6 +547,10 @@ bool OtaSender::windowDue() {
 }
 
 void OtaSender::scheduleNextWindow() {
+  if (_abort_requested) {
+    _next_window_ms = _io.nowMs() + ABORT_GAP_MS;
+    return;
+  }
   _next_window_ms = _io.nowMs() + windowIntervalMs();
 }
 
@@ -574,6 +580,17 @@ void OtaSender::noteAnswer() {
   _st.last_answer_unix = _io.unixNow();
   _st.answers++;
   _win.any_answer = true;
+}
+
+// An abort try (its login or the ABORT itself) went unanswered: no quiet rest, just the next try
+// after the short gap, and a stop after the last one.
+void OtaSender::noteAbortUnanswered() {
+  _abort_tries++;
+  if (_abort_tries >= ABORT_TRIES) {
+    stop(STOP_ABORT_UNANSWERED);
+    return;
+  }
+  _next_window_ms = _io.nowMs() + ABORT_GAP_MS;
 }
 
 void OtaSender::noteQuietWindow() {
@@ -1174,11 +1191,8 @@ void OtaSender::concludeRequests() {
       _probe_next = true;   // the next window asks with one fragment, not the whole block
     }
     if (_win.op == OP_ABORT) {
-      _abort_tries++;
-      if (_abort_tries >= ABORT_TRIES) {
-        stop(STOP_ABORT_UNANSWERED);
-        return;
-      }
+      noteAbortUnanswered();
+      return;
     }
     noteQuietWindow();
     return;
@@ -1296,6 +1310,11 @@ void OtaSender::tickLogin() {
           return;
         }
         _next_window_ms = now + INSTALL_GAP_MS;
+        save();
+        return;
+      }
+      if (_after_login == PH_ABORT) {
+        noteAbortUnanswered();
         save();
         return;
       }
