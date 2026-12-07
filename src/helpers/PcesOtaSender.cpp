@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 namespace pces_ota {
 
@@ -128,6 +129,38 @@ bool routeEqual(const OtaRoute& a, const OtaRoute& b) {
     return false;
   }
   return memcmp(a.path, b.path, (size_t)a.hops * a.hash_size) == 0;
+}
+
+// A route as hex hops for the log, "direct" for none.
+static void routeText(const OtaRoute& r, char* out, size_t cap) {
+  if (r.hops == 0) {
+    snprintf(out, cap, "direct");
+    return;
+  }
+  size_t used = 0;
+  out[0] = 0;
+  for (uint8_t h = 0; h < r.hops && used + 2 * r.hash_size + 2 < cap; h++) {
+    if (h > 0) {
+      out[used] = ' ';
+      used++;
+    }
+    for (uint8_t b = 0; b < r.hash_size; b++) {
+      snprintf(&out[used], cap - used, "%02X", r.path[h * r.hash_size + b]);
+      used += 2;
+    }
+  }
+}
+
+static const char* opName(uint8_t op) {
+  switch (op) {
+    case 0x00: return "INFO";
+    case 0x01: return "MANIFEST";
+    case 0x02: return "LEAVES";
+    case 0x03: return "DATA";
+    case 0x04: return "STATUS";
+    case 0x05: return "ABORT";
+  }
+  return "?";
 }
 
 const char* phaseText(OtaPhase p) {
@@ -280,6 +313,10 @@ bool OtaSender::startNew(const MotaInfo& info, const char* file_name, const uint
   _paused = true;
   _after_login = PH_INFO;
   resetRam();
+  char rt[48];
+  routeText(route, rt, sizeof(rt));
+  logEvent("start", "file %s; %u blocks; route %s; %u windows per hour", _st.file_name,
+           (unsigned)_st.block_count, rt, (unsigned)_st.windows_per_hour);
   save();
   return true;
 }
@@ -314,7 +351,18 @@ bool OtaSender::load(const OtaSenderState& saved, const MotaInfo& info) {
     uint32_t wait_s = _st.last_window_unix + interval_s - now_unix;
     _next_window_ms = _io.nowMs() + wait_s * MS_PER_S;
   }
+  logEvent("loaded", "file %s; %s; last timestamp %lu", _st.file_name, phaseText((OtaPhase)_st.phase),
+           (unsigned long)_st.last_ts);
   return true;
+}
+
+void OtaSender::logEvent(const char* event, const char* fmt, ...) {
+  char detail[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(detail, sizeof(detail), fmt, args);
+  va_end(args);
+  _io.logLine(event, detail);
 }
 
 void OtaSender::save() {
@@ -324,11 +372,15 @@ void OtaSender::save() {
 }
 
 void OtaSender::setPhase(OtaPhase p) {
+  if (_st.phase != p) {
+    logEvent("phase", "%s", phaseText(p));
+  }
   _st.phase = p;
   save();
 }
 
 void OtaSender::stop(StopReason r) {
+  logEvent("stop", "%s", stopText(r));
   _st.stop_reason = r;
   _win.open = false;
   _abort_requested = false;
@@ -355,6 +407,7 @@ void OtaSender::resume() {
     return;
   }
   _paused = false;
+  logEvent("resume", "%s", phaseText(p));
   if (p == PH_COMPLETE) {
     return;   // nothing goes on air until the operator confirms the install
   }
@@ -387,6 +440,7 @@ void OtaSender::pause() {
   _paused = true;
   _win.open = false;
   _logged_in = false;
+  logEvent("pause", "%s", phaseText((OtaPhase)_st.phase));
   save();
 }
 
@@ -398,6 +452,7 @@ void OtaSender::abort() {
     return;
   }
   _paused = false;
+  logEvent("abort", "asked in %s", phaseText((OtaPhase)_st.phase));
   _abort_requested = true;
   _abort_tries = 0;
   _st.stop_reason = STOP_NONE;
@@ -423,6 +478,7 @@ void OtaSender::confirmInstall() {
   _st.install_ok_seen = 0;
   _install_tries = 0;
   _next_window_ms = _io.nowMs();
+  logEvent("install", "confirmed by the operator");
   setPhase(PH_INSTALL);
 }
 
@@ -431,6 +487,7 @@ void OtaSender::setWindowsPerHour(uint8_t windows_per_hour) {
     return;
   }
   _st.windows_per_hour = windows_per_hour;
+  logEvent("budget", "%u windows per hour", (unsigned)windows_per_hour);
   save();
 }
 
@@ -440,6 +497,9 @@ void OtaSender::setRoute(const OtaRoute& route) {
   }
   _st.route = route;
   _logged_in = false;
+  char rt[48];
+  routeText(route, rt, sizeof(rt));
+  logEvent("route", "set to %s", rt);
   save();
 }
 
@@ -531,6 +591,8 @@ bool OtaSender::checkClockAndRoute() {
       return false;
     }
     _next_window_ms = _io.nowMs() + (_st.last_ts - now_unix + 1) * MS_PER_S;
+    logEvent("clock_wait", "clock %lu not past the last timestamp %lu", (unsigned long)now_unix,
+             (unsigned long)_st.last_ts);
     return false;
   }
   if (!_io.routeIs(_st.route)) {
@@ -538,6 +600,7 @@ bool OtaSender::checkClockAndRoute() {
       stop(STOP_ROUTE_REPLACED);
       return false;
     }
+    logEvent("route", "the stored route had changed: set back to P");
   }
   return true;
 }
@@ -569,6 +632,7 @@ bool OtaSender::handleSendResult(SendResult r) {
     return false;
   }
   _send_failures++;
+  logEvent("send_failed", "local send failure %u in a row", (unsigned)_send_failures);
   if (_send_failures >= SEND_FAILURE_LIMIT) {
     stop(STOP_SEND_FAILING);
   }
@@ -590,6 +654,7 @@ void OtaSender::noteAnswer() {
 // after the short gap, and a stop after the last one.
 void OtaSender::noteAbortUnanswered() {
   _abort_tries++;
+  logEvent("no_answer", "abort try %u of %u", (unsigned)_abort_tries, (unsigned)ABORT_TRIES);
   if (_abort_tries >= ABORT_TRIES) {
     stop(STOP_ABORT_UNANSWERED);
     return;
@@ -599,6 +664,7 @@ void OtaSender::noteAbortUnanswered() {
 
 void OtaSender::noteQuietWindow() {
   _st.quiet_windows++;
+  logEvent("no_answer", "%u windows in a row without an answer", (unsigned)_st.quiet_windows);
   if (_st.quiet_windows < QUIET_WINDOWS_LIMIT) {
     return;
   }
@@ -827,7 +893,30 @@ void OtaSender::planWindowForPhase() {
     default:
       break;
   }
+  logWindowPlan();
   save();
+}
+
+// One line per window of requests: what it carries.
+void OtaSender::logWindowPlan() {
+  if (!_win.open || _win.kind != WK_REQUESTS) {
+    return;
+  }
+  if (_win.op == OP_DATA) {
+    char frags[40];
+    size_t used = 0;
+    frags[0] = 0;
+    for (uint8_t i = 0; i < _win.count && used + 4 < sizeof(frags); i++) {
+      int n = snprintf(&frags[used], sizeof(frags) - used, "%s%u", i == 0 ? "" : " ",
+                       (unsigned)(_win.req[i].data[2 + MOTA_MID_LEN + 2] & ~ANSWER_WANTED));
+      used += (size_t)n;
+    }
+    logEvent("window", "#%lu DATA block %u; fragments %s%s", (unsigned long)_st.windows_sent,
+             (unsigned)_cur_block, frags, _probe_next ? " (probe)" : "");
+    return;
+  }
+  logEvent("window", "#%lu %s; %u request(s)", (unsigned long)_st.windows_sent, opName(_win.op),
+           (unsigned)_win.count);
 }
 
 void OtaSender::beginLogin(OtaPhase after) {
@@ -858,6 +947,10 @@ void OtaSender::sendDue() {
     recordTimestamp(tag);
     r.tag = tag;
     r.sent = true;
+    r.sent_ms = now;
+    logEvent("send", "%s %u/%u; %u bytes; ts %lu%s", opName(_win.op), (unsigned)(_win.next + 1),
+             (unsigned)_win.count, (unsigned)r.len, (unsigned long)tag,
+             r.answer_len > 0 ? "; answer wanted" : "");
     _win.next++;
     if (_win.next < _win.count) {
       _win.next_send_ms = now + requestSpacingMs(r.len);
@@ -886,12 +979,15 @@ bool OtaSender::onAnswer(uint32_t tag, const uint8_t* data, uint32_t len) {
     return false;
   }
   if (match->answered) {
+    logEvent("answer", "%s duplicate", opName(_win.op));
     return true;   // a duplicate
   }
   if (len < ANSWER_HEADER || data[0] != 1) {
+    logEvent("answer", "%s not understood (%lu bytes)", opName(_win.op), (unsigned long)len);
     return true;   // ours, but not an answer this sender understands
   }
   match->answered = true;
+  logAnswer(*match, data, len);
   noteAnswer();
 
   // The answer is processed now, so it needn't be kept: each op's handler reads what it needs.
@@ -1053,6 +1149,40 @@ bool OtaSender::onAnswer(uint32_t tag, const uint8_t* data, uint32_t len) {
   return true;
 }
 
+// One line per answer: the status, the repeater's state, the delay since its request, and what
+// the op reports.
+void OtaSender::logAnswer(const Request& r, const uint8_t* a, uint32_t len) {
+  unsigned status = a[1];
+  unsigned state = a[2];
+  unsigned long delay_ms = (unsigned long)(_io.nowMs() - r.sent_ms);
+  if (_win.op == OP_INFO && len >= INFO_ANSWER_LEN) {
+    logEvent("answer", "INFO status %u state %u after %lu ms; fw %08lx body %02x%02x%02x%02x%02x%02x%02x%02x; "
+             "boot %u; staged %u/%u, leaves %u, drops %u",
+             status, state, delay_ms, (unsigned long)readU32(&a[8]), a[12], a[13], a[14], a[15], a[16],
+             a[17], a[18], a[19], (unsigned)a[24], (unsigned)readU16(&a[30]), (unsigned)readU16(&a[32]),
+             (unsigned)readU16(&a[34]), (unsigned)readU16(&a[36]));
+    return;
+  }
+  if (_win.op == OP_DATA && len >= DATA_ANSWER_LEN) {
+    logEvent("answer", "DATA status %u state %u after %lu ms; block %u held %02x written %u; %u present",
+             status, state, delay_ms, (unsigned)readU16(&a[3]), (unsigned)a[5], (unsigned)a[6],
+             (unsigned)readU16(&a[7]));
+    return;
+  }
+  if (_win.op == OP_LEAVES && len >= LEAVES_ANSWER_LEN) {
+    logEvent("answer", "LEAVES status %u state %u after %lu ms; %u leaves received", status, state, delay_ms,
+             (unsigned)readU16(&a[3]));
+    return;
+  }
+  if (_win.op == OP_STATUS && len >= STATUS_ANSWER_FIXED) {
+    logEvent("answer", "STATUS status %u state %u after %lu ms; %u/%u present; bitmap from %u, %u bits; %u drops",
+             status, state, delay_ms, (unsigned)readU16(&a[3]), (unsigned)readU16(&a[5]),
+             (unsigned)readU16(&a[7]), (unsigned)readU16(&a[9]), (unsigned)readU16(&a[11]));
+    return;
+  }
+  logEvent("answer", "%s status %u state %u after %lu ms", opName(_win.op), status, state, delay_ms);
+}
+
 void OtaSender::handleDataAnswer(const uint8_t* a, uint8_t rstate) {
   uint32_t block = readU16(&a[3]);
   uint8_t held = a[5];
@@ -1190,6 +1320,19 @@ void OtaSender::closeWindow() {
 }
 
 void OtaSender::concludeRequests() {
+  uint32_t wanted = 0;
+  uint32_t got = 0;
+  for (uint8_t i = 0; i < _win.count; i++) {
+    if (_win.req[i].answer_len > 0) {
+      wanted++;
+      if (_win.req[i].answered) {
+        got++;
+      }
+    }
+  }
+  if (got < wanted) {
+    logEvent("window_end", "%s: %lu of %lu answers", opName(_win.op), (unsigned long)got, (unsigned long)wanted);
+  }
   if (!_win.any_answer) {
     if (_win.op == OP_DATA) {
       _probe_next = true;   // the next window asks with one fragment, not the whole block
@@ -1254,6 +1397,7 @@ void OtaSender::tickLogin() {
       _win.open = false;
       return;
     }
+    logEvent("path_seed", "before the login");
     _win.login_step = LS_LOGIN;
     _win.next_send_ms = now + requestSpacingMs(PATH_PACKET_LEN);
     return;
@@ -1277,10 +1421,17 @@ void OtaSender::tickLogin() {
     if (!_st.logged_in_before) {
       _win.deadline_ms += FLOOD_ANSWER_EXTRA_MS;
     }
+    _win.next_send_ms = now;   // the login's send time, for its answer's delay
+    char rt[48];
+    routeText(_st.route, rt, sizeof(rt));
+    logEvent("login", "#%lu sent along %s; ts %lu; for %s", (unsigned long)_st.windows_sent, rt, (unsigned long)ts,
+             phaseText(_after_login));
     return;
   }
   if (_win.login_step == LS_WAIT_ANSWER) {
     if (_win.login_answered) {
+      logEvent("login", "answered after %lu ms: %s, %s", (unsigned long)(now - _win.next_send_ms),
+               _win.login_ok ? "ok" : "refused", _win.login_admin ? "admin" : "not admin");
       if (!_win.login_ok) {
         stop(STOP_LOGIN_REFUSED);
         return;
@@ -1307,6 +1458,7 @@ void OtaSender::tickLogin() {
     }
     if (reached(now, _win.deadline_ms)) {
       _win.open = false;
+      logEvent("login", "no answer");
       if (_after_login == PH_INSTALL) {
         _install_tries++;
         if (_install_tries >= INSTALL_TRIES) {
@@ -1344,6 +1496,7 @@ void OtaSender::tickLogin() {
       }
       return;
     }
+    logEvent("path_seed", "after the login");
     _win.open = false;
     setPhase(_after_login);
   }
@@ -1370,6 +1523,7 @@ void OtaSender::sendCliCommand(const char* command) {
   }
   recordTimestamp(ts);
   uint32_t now = _io.nowMs();
+  logEvent("cli", "sent '%s'; ts %lu", text, (unsigned long)ts);
   _win.deadline_ms = now + answerTimeoutMs(CLI_REQUEST_LEN, CLI_ANSWER_LEN) + CLI_EXTRA_MS;
   _next_window_ms = now + INSTALL_GAP_MS;
   _cli_reply[0] = 0;
@@ -1384,6 +1538,7 @@ bool OtaSender::onCliReply(const char* text) {
     return false;
   }
   snprintf(_cli_reply, sizeof(_cli_reply), "%s", text + plen);
+  logEvent("cli", "reply '%s'", _cli_reply);
   _win.cli_answered = true;
   noteAnswer();
   closeWindow();
@@ -1392,6 +1547,9 @@ bool OtaSender::onCliReply(const char* text) {
 
 void OtaSender::concludeCli() {
   // The install step reads the outcome (_win.cli_answered and _cli_reply) on its next tick.
+  if (!_win.cli_answered) {
+    logEvent("cli", "no reply");
+  }
 }
 
 void OtaSender::startInstallLogin(InstallStep next) {
@@ -1550,6 +1708,11 @@ void OtaSender::tick() {
     }
     if (r == ROUTE_READY && routeValid(fresh)) {
       _st.route = fresh;
+      char rt[48];
+      routeText(fresh, rt, sizeof(rt));
+      logEvent("route", "fresh route after the quiet spell: %s", rt);
+    } else {
+      logEvent("route", "no fresh route: P kept");
     }
     _next_window_ms = now;
     beginLogin(PH_INFO);

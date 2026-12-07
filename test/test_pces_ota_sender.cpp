@@ -510,6 +510,20 @@ public:
     have_saved = true;
   }
 
+  std::vector<std::string> log;
+  void logLine(const char* event, const char* detail) override {
+    log.push_back(std::string(event) + "," + detail);
+  }
+  int logCount(const char* prefix) const {
+    int n = 0;
+    for (size_t i = 0; i < log.size(); i++) {
+      if (log[i].compare(0, strlen(prefix), prefix) == 0) {
+        n++;
+      }
+    }
+    return n;
+  }
+
   // Advance the simulation by one step.
   void step(uint32_t dt) {
     ms += dt;
@@ -749,6 +763,20 @@ static void testCleanTransfer() {
   }
   CHECK(io.saved.phase == PH_COMPLETE);
   CHECK(io.saved.blocks_present == 40);
+  // The log: one send line per request, a window line per window of requests, no line breaks.
+  CHECK(io.logCount("send,") == io.requests);
+  CHECK(io.logCount("start,") == 1);
+  CHECK(io.logCount("login,") == 2);   // sent, answered
+  CHECK(io.logCount("path_seed,") == 1);
+  CHECK(io.logCount("answer,DATA status 0") == 40);
+  for (size_t i = 0; i < io.log.size(); i++) {
+    CHECK(io.log[i].find('\n') == std::string::npos);
+  }
+  if (getenv("OTA_PRINT_LOG")) {
+    for (size_t i = 0; i < io.log.size() && i < 40; i++) {
+      printf("  log: %s\n", io.log[i].c_str());
+    }
+  }
 }
 
 // Lossy air both ways, a repeater reboot in the middle, a sender restart in the middle.

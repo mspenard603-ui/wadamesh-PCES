@@ -242,6 +242,13 @@ public:
 
   // Keep the state (called after every change worth keeping).
   virtual void saveState(const OtaSenderState& s) = 0;
+
+  // One line of the session log: a short event name and a free-text detail (no line breaks).
+  // Optional: the default keeps no log.
+  virtual void logLine(const char* event, const char* detail) {
+    (void)event;
+    (void)detail;
+  }
 };
 
 class OtaSender {
@@ -322,6 +329,7 @@ private:
     bool sent;
     bool answered;
     uint32_t tag;
+    uint32_t sent_ms;        // when it went out, for the answer's delay in the log
   };
 
   struct Window {
@@ -346,6 +354,15 @@ private:
   };
 
   OtaSenderIo& _io;
+
+  // The session log (OtaSenderIo::logLine).
+  void logEvent(const char* event, const char* fmt, ...)
+#if defined(__GNUC__)
+      __attribute__((format(printf, 3, 4)))
+#endif
+      ;
+  void logWindowPlan();
+  void logAnswer(const Request& r, const uint8_t* data, uint32_t len);
   OtaSenderState _st;
   MotaInfo _file;
   bool _have_session;

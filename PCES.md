@@ -318,6 +318,13 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
     `ver`.
   - On no answer: it waits, logs in, and sends `ota install` again.
   - On `Err - nothing complete staged`: an earlier install ran; it logs in and sends `ver`.
+- **Log.** Each session event is appended to `/OTA/ota_log.csv` on the SD card (`utc, unix,
+  uptime_ms, event, detail`): start, resume, pause and the repeater's name; every login (route,
+  timestamp, answer delay), PATH packet and window (the op, or the block and its fragments, and
+  whether it is a probe); every request (size, timestamp) and answer (status, the repeater's state,
+  delay, and what INFO, LEAVES, STATUS or DATA report); unanswered windows, quiet rests, route
+  changes, phase changes, stops, and the install's CLI commands and replies. Past 512 KB it moves
+  to `ota_log.old.csv`.
 - **Abort.** **Abort on the repeater** sends ABORT after a confirmation. It isn't held to the
   budget: when not logged in, the login goes first, and every try (login or ABORT) is 30 s after
   the last. Three unanswered tries stop the session; then use `ota abort` at the repeater.

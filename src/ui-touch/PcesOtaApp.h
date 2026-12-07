@@ -20,6 +20,10 @@
 namespace {
 
 static const char* const kOtaDir = "/OTA";
+// The session log: one line per event, appended; renamed to the .old file past the size limit.
+static const char* const kOtaLogPath = "/OTA/ota_log.csv";
+static const char* const kOtaLogOldPath = "/OTA/ota_log.old.csv";
+static const uint32_t kOtaLogMaxBytes = 512 * 1024;
 static const char* const kOtaStateKey = "ota_s";
 static constexpr uint32_t kOtaTickMs = 250;
 static constexpr uint32_t kOtaLabelRefreshMs = 1000;
@@ -103,6 +107,45 @@ public:
       closeFile();
     }
     return false;
+  }
+
+  // One CSV line: UTC time, unix seconds, uptime in ms, event, detail (quoted).
+  void logLine(const char* event, const char* detail) override {
+    File log = SD.open(kOtaLogPath, FILE_APPEND);
+    if (!log) {
+      SD.mkdir(kOtaDir);
+      log = SD.open(kOtaLogPath, FILE_APPEND);
+      if (!log) {
+        return;
+      }
+    }
+    if (log.size() == 0) {
+      log.print("utc,unix,uptime_ms,event,detail\n");
+    }
+    const uint32_t unix_now = the_mesh.uiUnixNow();
+    const time_t t = (time_t)unix_now;
+    struct tm utc;
+    gmtime_r(&t, &utc);
+    char when[24];
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &utc);
+    char quoted[180];
+    size_t n = 0;
+    for (const char* c = detail; *c != 0 && n + 1 < sizeof(quoted); c++) {
+      // A double quote would end the CSV field early.
+      quoted[n] = (*c == '"') ? '\'' : *c;
+      n++;
+    }
+    quoted[n] = 0;
+    char line[260];
+    snprintf(line, sizeof(line), "%s,%lu,%lu,%s,\"%s\"\n", when, (unsigned long)unix_now,
+             (unsigned long)millis(), event, quoted);
+    log.print(line);
+    const bool too_big = log.size() > kOtaLogMaxBytes;
+    log.close();
+    if (too_big) {
+      SD.remove(kOtaLogOldPath);
+      SD.rename(kOtaLogPath, kOtaLogOldPath);
+    }
   }
 
   bool routeIs(const pces_ota::OtaRoute& r) override {
@@ -612,6 +655,19 @@ void otaBudgetCb(lv_event_t* e) {
 
 // The admin password the Repeater admin app saved for this repeater ("Remember"), when the one here
 // is empty. Looked up each time, so one saved after the repeater was chosen here is found too.
+// The repeater's name in the log, as the sender knows it only by its key.
+void otaLogRepeater() {
+  ContactInfo* c = otaRepeaterContact();
+  char detail[64];
+  if (c) {
+    snprintf(detail, sizeof(detail), "%s (%02x%02x%02x%02x)", c->name, c->id.pub_key[0], c->id.pub_key[1],
+             c->id.pub_key[2], c->id.pub_key[3]);
+  } else {
+    snprintf(detail, sizeof(detail), "%s", "not in contacts");
+  }
+  s_ota_io->logLine("repeater", detail);
+}
+
 void otaFillSavedPassword() {
   if (s_ota_io->password[0] != 0) {
     return;
@@ -659,6 +715,7 @@ void otaStartCb(lv_event_t* e) {
     return;
   }
   s_ota->message[0] = 0;
+  otaLogRepeater();
   s_ota->sender->resume();
   otaRender();
 }
@@ -674,6 +731,7 @@ void otaResumeCb(lv_event_t* e) {
     return;
   }
   s_ota->message[0] = 0;
+  otaLogRepeater();
   s_ota->sender->resume();
   otaRender();
 }
