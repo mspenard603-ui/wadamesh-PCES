@@ -388,7 +388,7 @@ mostly the packet's own time on air (TX done comes when the packet has gone out)
 STATUS 1.1 s, LEAVES 1.3 s, MANIFEST 1.8 to 2.2 s, DATA 1.4 to 2.4 s, login 1.5 to 2.7 s); the
 timeouts were 8.5 to 9.3 s for DATA. Two DATA windows in a row (block 5) went unanswered and no
 late answer followed, so both were lost on air, not slow; the next probe was answered. The first
-login of the session also went unanswered. Fragments lost: 4 of 51. No answer came late in this
+login of the session also went unanswered. 57 fragments went out for the 6 blocks; at least 4 were lost. No answer came late in this
 run, so the late-answer path has run only in the host tests. The install took
 3 min 6 s: `ota install` answered OK in 3 s, the 2-minute reboot wait, a login (1.6 s), a `ver`
 without a reply, and a second `ver` answered in 1.9 s.
