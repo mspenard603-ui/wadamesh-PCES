@@ -213,6 +213,7 @@ static char s_ota_title[24];
 
 void otaRender();
 void otaBack();
+void otaClose();
 
 ContactInfo* otaRepeaterContact() {
   if (!s_ota) {
@@ -505,9 +506,15 @@ void otaAskPcesCb(lv_event_t* e) {
     return;
   }
   ContactInfo* c = otaRepeaterContact();
-  if (c) {
-    openPcesFor(c);
+  if (!c) {
+    return;
   }
+  // PCES takes the status bar's Back over; were this page left open under it, closing PCES would
+  // leave this page with no way back. So this page closes first (the session goes on ticking), and
+  // the Firmware tile brings it back.
+  ContactInfo target = *c;
+  otaClose();
+  openPcesFor(&target);
 }
 
 // A route typed as hex hops, e.g. "5F,A2" or "5f21 a2b3" (every hop the same width).
@@ -838,7 +845,7 @@ void otaRenderRouteRows(lv_obj_t* card, ContactInfo* c) {
       setButton(card, UI_ICON_ROUTE, "Use the advert's route", otaUseAdvertRouteCb);
     }
   }
-  setButton(card, UI_ICON_ROUTE, "Ask PCES for a route", otaAskPcesCb);
+  setButton(card, UI_ICON_ROUTE, "Ask PCES for a route (opens PCES)", otaAskPcesCb);
   s_ota_route_ta = setField(card, "Enter a route", "Hops in hex, e.g. 5F,A2 (empty: direct)", 60);
   setButton(card, UI_ICON_CHECK, "Set this route", otaSetRouteCb);
 }
@@ -1027,11 +1034,22 @@ void otaRenderSavedUnusable() {
   setButton(card, UI_ICON_X, "Close this session", otaForgetCb);
 }
 
+void otaBackCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) {
+    return;
+  }
+  otaBack();
+}
+
 void otaRender() {
   if (!s_ota || !s_ota_root) {
     return;
   }
   otaNewPage();
+  if (s_ota->view == OV_MAIN) {
+    // Tapping the title bar goes back too; this button is the one that can be seen.
+    setButton(s_ota_page, UI_ICON_ARROW_LEFT, "Back to the menu", otaBackCb);
+  }
   if (s_ota->view == OV_PICK_FILE) {
     otaRenderFilePicker();
   } else if (s_ota->view == OV_PICK_REPEATER) {
