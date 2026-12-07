@@ -419,4 +419,4 @@ No answer came late in any of these runs, so the late-answer path has run only i
 
 - No automatic test-send over the new route (it stays "unverified"); **Trace route** is the manual test.
 - LINK is encoded and decoded but has no screen.
-- The target picker lists the 64 most recently heard contacts. For any other, use **PCES route** on the contact.
+- The target picker lists favourites only, as the firmware updater's repeater picker does. For any other contact, use **PCES route** on it.

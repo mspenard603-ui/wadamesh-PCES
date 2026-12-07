@@ -1562,15 +1562,18 @@ void pcesNewPage() {
 
 void pcesRenderPicker() {
   s_pces_log_first = s_pces_log_last = nullptr;
-  lv_obj_t* card = setCardIn(s_pces_page, TR("Choose a target"));
+  lv_obj_t* card = setCardIn(s_pces_page, TR("Choose a target (favourites)"));
   setButton(card, UI_ICON_X, "Cancel", pcesPickCancelCb);
-  // Most recently heard first; servers are not targets (their route is asked on their advert).
+  // Favourites only, most recently heard first: a busy mesh lists far too many contacts to pick
+  // from, and the targets worth a measured route (the firmware updater's repeaters among them)
+  // are the starred ones. Servers are not targets (their route is asked on their advert).
   const uint32_t n = the_mesh.getNumContacts();
   static uint16_t order[64];
   int m = 0;
   for (uint32_t i = 0; i < n && m < 64; ++i) {
     ContactInfo c;
     if (!the_mesh.getContactByIdx(i, c) || c.type == ADV_TYPE_NONE) continue;
+    if (!touchPrefsIsFavorite(c.id.pub_key)) continue;
     order[m++] = (uint16_t)i;
   }
   for (int i = 0; i < m; ++i)
@@ -1588,7 +1591,9 @@ void pcesRenderPicker() {
     setButton(card, c.type == ADV_TYPE_REPEATER ? UI_ICON_RADIO_TOWER : c.type == ADV_TYPE_ROOM ? UI_ICON_USERS : UI_ICON_USER,
               buf, pcesTargetChosenCb, (void*)(uintptr_t)order[i]);
   }
-  if (n > 64) setNote(card, "Showing the 64 first contacts. Use PCES route on a contact for any other.");
+  if (m == 0) {
+    setNote(card, "No favourites. Star the contact in Contacts, or use PCES route on the contact.");
+  }
 }
 
 void pcesRenderMain();
