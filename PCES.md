@@ -379,7 +379,17 @@ Route P was `F7C3` (one relay, 2-byte hashes) throughout. Answer delays through 
 next was answered after 4.3 s: INFO through a relay is the closest margin seen. The spec then
 changed (PCES-Firmware `cae2987`): the timeout takes the largest answer (7.4 s over one relay at
 SF7 / 62.5 kHz), counts from TX done, and a late answer still counts. Those changes are in, and the
-log now separates queueing from time on air; not yet run on air. The install took
+log now separates queueing from time on air. Over the same relay with that build, 2026-12-07:
+v1.1.63 to v1.1.0, 6 blocks at 60 windows an hour, staged in 17 minutes; installed, `ver` gave
+v1.1.0 at the first try. Every request, login, PATH and CLI command logged its TX done. From
+queueing to TX done took 0.2 s for INFO and STATUS and 0.57 s for a full DATA fragment, which is
+mostly the packet's own time on air (TX done comes when the packet has gone out). Twice it took
+1.0 to 1.2 s, waiting for a clear channel. Answers came 1.1 to 2.4 s after TX done (INFO 1.8 s,
+STATUS 1.1 s, LEAVES 1.3 s, MANIFEST 1.8 to 2.2 s, DATA 1.4 to 2.4 s, login 1.5 to 2.7 s); the
+timeouts were 8.5 to 9.3 s for DATA. Two DATA windows in a row (block 5) went unanswered and no
+late answer followed, so both were lost on air, not slow; the next probe was answered. The first
+login of the session also went unanswered. Fragments lost: 4 of 51. No answer came late in this
+run, so the late-answer path has run only in the host tests. The install took
 3 min 6 s: `ota install` answered OK in 3 s, the 2-minute reboot wait, a login (1.6 s), a `ver`
 without a reply, and a second `ver` answered in 1.9 s.
 
