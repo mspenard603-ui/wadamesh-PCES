@@ -393,7 +393,14 @@ run, so the late-answer path has run only in the host tests. Then the wrong-base
 with the repeater on v1.1.0, the v1.1.63-to-v1.1.0 delta. The login was answered, INFO reported
 body `2705310c2373b77b` (v1.1.0, as `ota image` gives for it) and state idle, and the session
 stopped at once with "The delta was made from another image than the one running." No MANIFEST
-or DATA went out, and nothing was staged. The install took
+or DATA went out, and nothing was staged. Then the default pacing, the same day: v1.1.0 to v1.1.63 over the
+same relay at 6 windows an hour. 13 windows, each 10 minutes after the last, staged the 6 blocks
+in 2 h 10 min with one login. 12 windows were answered; the unanswered one (a two-fragment resend)
+was followed by an answered probe. Answers came 1.1 to 4.0 s after TX done (the 4.0 s one after
+a 1 s wait for a clear channel at our end). 47 fragments went out; at least 3 were lost.
+`ota install` was answered OK in 2.5 s. The log copied off the card ends there, but the repeater
+then reported `ver` v1.18.0-pces_v1.1.63, `ota image` body `dbac199714fb1fb9`, and `ota status`
+idle, boot normal. The install took
 3 min 6 s: `ota install` answered OK in 3 s, the 2-minute reboot wait, a login (1.6 s), a `ver`
 without a reply, and a second `ver` answered in 1.9 s.
 
