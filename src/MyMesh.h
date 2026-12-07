@@ -1407,6 +1407,30 @@ public:
     return true;
   }
 
+  /** A direct route to the node from the path its last advert took to reach us: that path lists
+   *  the node's own neighbour first and ours last, so the route out is the same hops in reverse
+   *  order. Zero hops when we heard the advert directly. False when no advert from it was heard
+   *  since boot. */
+  bool uiOtaAdvertRoute(const uint8_t pub_key[PUB_KEY_SIZE], pces_ota::OtaRoute& r) {
+    uint8_t packed = 0;
+    uint8_t heard[MAX_PATH_SIZE];
+    if (!getAdvertPath(pub_key, PUB_KEY_SIZE, packed, heard, sizeof(heard))) {
+      return false;
+    }
+    memset(&r, 0, sizeof(r));
+    r.hops = packed & 63;
+    r.hash_size = (uint8_t)((packed >> 6) + 1);
+    const size_t bytes = (size_t)r.hops * r.hash_size;
+    if (bytes > sizeof(r.path)) {
+      return false;
+    }
+    for (uint8_t hop = 0; hop < r.hops; hop++) {
+      const uint8_t from = (uint8_t)(r.hops - 1 - hop);
+      memcpy(&r.path[hop * r.hash_size], &heard[from * r.hash_size], r.hash_size);
+    }
+    return true;
+  }
+
   /** Install route r for the contact (nothing is written when it is already the route). Not
    *  pinned here: a pin is PCES's mark of a route it measured (its badge shows the score), and
    *  the session sets its route back before every window anyway. */

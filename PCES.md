@@ -273,10 +273,12 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
   - a full image's hash, and the signature when there is one.
 
   The file is read from the card block by block, so it may be larger than RAM.
-- **The repeater, route and password.**
-  - Route P is the repeater contact's stored route. **Ask PCES for a route** opens the PCES page
-    for it; a route PCES installs is measured both ways. A route can also be typed in hex hops
-    (`5F,A2`).
+- **The repeater, route and password.** The list shows favourite (starred) repeaters only.
+  - Route P is the repeater contact's stored route, however it was found. When it has none,
+    choosing the repeater takes the route its last advert came over, reversed (zero hops when it
+    was heard directly); **Use the advert's route** does the same later. **Ask PCES for a route**
+    opens the PCES page for it; a route PCES installs is measured both ways. A route can also be
+    typed in hex hops (`5F,A2`).
   - With no route stored, nothing can be sent.
   - The admin password is the one the Repeater admin app remembers, or typed in.
 - **Start.** Nothing is sent before **Start**. Then:
@@ -299,7 +301,7 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
     not held.
 - **Stop rules.**
   - Three windows in a row with no answer: rest 30 minutes, then log in again. A route PCES has
-    installed since is used.
+    installed since is used; otherwise the route of the repeater's latest advert, if it differs.
   - No answer for 24 hours: stop.
   - INFO stops the session on a wrong target, a wrong base image, another firmware staged, or a
     failed staging.

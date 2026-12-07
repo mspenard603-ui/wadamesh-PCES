@@ -133,14 +133,23 @@ public:
 
   uint32_t airtimeMs(uint32_t packet_len) override { return the_mesh.uiAirtimeMs(packet_len); }
 
-  // After a quiet spell: a route PCES (or the operator) installed since is taken, as it is pinned;
-  // a route the mesh learned by itself is not, and P stays. Asking PCES for a fresh route is the
-  // operator's, from the PCES app.
+  // After a quiet spell: a route PCES installed since (pinned) comes first. Otherwise the route
+  // the repeater's last advert took, reversed, when it differs from the stored one: P has just
+  // gone unanswered three windows in a row. Otherwise P stays.
   pces_ota::FreshRoute freshRoute(pces_ota::OtaRoute& r) override {
     if (the_mesh.uiRoutePinned(pub) && the_mesh.uiOtaGetRoute(pub, r)) {
       return pces_ota::ROUTE_READY;
     }
-    return pces_ota::ROUTE_KEEP;
+    pces_ota::OtaRoute heard;
+    if (!the_mesh.uiOtaAdvertRoute(pub, heard)) {
+      return pces_ota::ROUTE_KEEP;
+    }
+    pces_ota::OtaRoute stored;
+    if (the_mesh.uiOtaGetRoute(pub, stored) && pces_ota::routeEqual(stored, heard)) {
+      return pces_ota::ROUTE_KEEP;
+    }
+    r = heard;
+    return pces_ota::ROUTE_READY;
   }
 
   void saveState(const pces_ota::OtaSenderState& s) override {
@@ -472,6 +481,12 @@ void otaRepeaterChosenCb(lv_event_t* e) {
     if (touchPrefsGetRepeaterPassword(c.id.pub_key, saved_pw, sizeof(saved_pw)) > 0) {
       snprintf(s_ota_io->password, sizeof(s_ota_io->password), "%s", saved_pw);
     }
+    // No stored route: take the one its last advert came over, reversed. Nothing goes on air.
+    pces_ota::OtaRoute stored;
+    pces_ota::OtaRoute heard;
+    if (!the_mesh.uiOtaGetRoute(c.id.pub_key, stored) && the_mesh.uiOtaAdvertRoute(c.id.pub_key, heard)) {
+      the_mesh.uiOtaSetRoute(c.id.pub_key, heard);
+    }
   }
   s_ota->view = OV_MAIN;
   otaRender();
@@ -540,6 +555,17 @@ bool otaParseRoute(const char* text, pces_ota::OtaRoute& r) {
   }
   r.hash_size = (uint8_t)width;
   return true;
+}
+
+void otaUseAdvertRouteCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_ota || !s_ota->have_repeater) {
+    return;
+  }
+  pces_ota::OtaRoute heard;
+  if (the_mesh.uiOtaAdvertRoute(s_ota->repeater, heard)) {
+    the_mesh.uiOtaSetRoute(s_ota->repeater, heard);
+  }
+  otaRender();
 }
 
 void otaSetRouteCb(lv_event_t* e) {
@@ -789,13 +815,28 @@ void otaRenderRouteRows(lv_obj_t* card, ContactInfo* c) {
     if (the_mesh.uiRoutePinned(c->id.pub_key)) {
       setNote(card, "The route PCES installed.", SET_TONE_INFO);
     } else {
-      setNote(card, "A route the mesh learned or one entered here. Prefer one PCES measured both ways, or "
-                    "one already used with this repeater.", SET_TONE_WARN);
+      setNote(card, "A route the mesh learned, from an advert, or entered here. It works as it is; one PCES "
+                    "measured both ways is the surest.", SET_TONE_INFO);
     }
   } else {
     setInfoRow(card, TR("Route P"), TR("None"));
-    setNote(card, "No stored route: a request would flood, so nothing can be sent. Ask PCES or enter one.",
+    setNote(card, "No stored route: a request would flood, so nothing can be sent. Use the advert's route, "
+                  "ask PCES, or enter one.",
             SET_TONE_DANGER);
+  }
+  pces_ota::OtaRoute heard;
+  if (c && the_mesh.uiOtaAdvertRoute(c->id.pub_key, heard)) {
+    pces_ota::OtaRoute stored;
+    const bool have_stored = the_mesh.uiOtaGetRoute(c->id.pub_key, stored);
+    if (heard.hops == 0) {
+      snprintf(buf, sizeof(buf), "%s", TR("Direct (a neighbour)"));
+    } else {
+      otaFmtRoute(heard, buf, sizeof(buf));
+    }
+    setInfoRow(card, TR("Its last advert"), buf);
+    if (!have_stored || !pces_ota::routeEqual(stored, heard)) {
+      setButton(card, UI_ICON_ROUTE, "Use the advert's route", otaUseAdvertRouteCb);
+    }
   }
   setButton(card, UI_ICON_ROUTE, "Ask PCES for a route", otaAskPcesCb);
   s_ota_route_ta = setField(card, "Enter a route", "Hops in hex, e.g. 5F,A2 (empty: direct)", 60);
