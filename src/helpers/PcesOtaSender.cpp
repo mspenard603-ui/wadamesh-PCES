@@ -1143,7 +1143,12 @@ void OtaSender::useAnswer(Request* match, const uint8_t* data, uint32_t len) {
         } else if (rstate == RS_COMPLETE) {
           setPhase(PH_INFO);
         }
-        // State manifest after the last fragment: the first was lost; the window again.
+        // The repeater has the whole manifest: the session has moved on, so the first half's
+        // answer is no longer needed and the window ends now. State manifest after the last
+        // fragment: the first was lost; the window again.
+        if (rstate != RS_MANIFEST) {
+          _win.open = false;
+        }
       }
       break;
     }

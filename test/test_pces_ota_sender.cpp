@@ -821,6 +821,30 @@ static void testCleanTransfer() {
   }
 }
 
+// The first MANIFEST half's answer is lost, the second's moves the session on: the window ends at
+// once instead of waiting out the timeout for the first.
+static void testManifestWindowEndsEarly() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(3 * 1024 + 300, 10, MOTA_CODEC_FULL, NULL, 11, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  s.resume();
+  runUntil(io, s, 3600 * 1000u, PH_MANIFEST, PH_MANIFEST);
+  CHECK(s.phase() == PH_MANIFEST);
+  io.drop_next_answer = true;
+  runUntil(io, s, 3600 * 1000u, PH_LEAVES, PH_LEAVES);
+  CHECK(s.phase() == PH_LEAVES);
+  CHECK(!s.windowOpen());
+  CHECK(io.logCount("window_end,MANIFEST") == 0);
+  runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  CHECK(stagedEquals(io, m));
+}
+
 // Runs until the log has at least `count` lines starting with prefix, or the time runs out.
 static void runUntilLogged(SimIo& io, uint32_t limit_ms, const char* prefix, int count) {
   uint32_t end = io.ms + limit_ms;
@@ -1552,6 +1576,7 @@ int main(int argc, char** argv) {
   testLateAnswers();
   testLateAnswerCancelsQuietRest();
   testLateLogin();
+  testManifestWindowEndsEarly();
   testProbe();
   testStops();
   testQuietAndDay();

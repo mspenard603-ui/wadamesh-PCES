@@ -11,6 +11,28 @@ PCES is **native firmware, not a Lua app**. wadamesh deliberately keeps
 transmissions out of Lua: apps cannot log in to nodes or send them requests. The
 Lua SDK is unchanged.
 
+## Release pces_1 (T-Deck)
+
+A build of this fork for the LilyGo T-Deck only, tagged `pces_1`. It is wadamesh beta_106 with
+PCES route finding and the PCES firmware updater added. It is not an official wadamesh release.
+
+- **Tag.** The tag doesn't start with `beta_`, so the device treats the build as a dev build:
+  About doesn't offer to "update" to an official beta (which would remove PCES), and no build
+  pings or reports go to wadamesh's servers. To go back to official wadamesh, flash an official
+  build.
+- **Flashing.** `firmware.bin` at 0x10000, for example
+  `py -m esptool --chip esp32s3 --port COMx write_flash 0x10000 firmware.bin`.
+- **New in it.**
+  - **Firmware update** (PCES page, then **Firmware update**): sends a `.mota` from `/OTA` on
+    the SD card to one PCES repeater over the mesh, paced and never flooded; resumes after a
+    restart of either end; install only on confirmation; **Abort on the repeater**; a session
+    log in `/OTA/ota_log.csv`. See "Firmware update" below.
+  - **Find best route** lists favourites only.
+- **Tested on air** (2026-12-07, a SenseCAP Solar repeater, direct and over one relay): updates
+  both ways, power cycles of both ends mid-transfer, the default 6 windows an hour, a delta for
+  the wrong base image refused before staging, and an abort. Not tested: ESP32 repeaters, two or
+  more relays, and an answer arriving after its timeout (host tests only).
+
 ## Where it is
 
 | Where | What |
