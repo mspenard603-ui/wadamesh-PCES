@@ -53,6 +53,9 @@ static const uint8_t MOTA_FLAG_SIGNED = 0x02;
 static const uint8_t MOTA_CODEC_FULL = 0;
 static const uint8_t MOTA_CODEC_DETOOLS_SEQUENTIAL = 1;
 static const uint8_t MOTA_CODEC_DETOOLS_INPLACE = 2;
+// A detools sequential patch compressed with LZMA (ESP32, PCES v1.1.3 and later). The sender sends
+// its blocks as they are, as for any codec; a repeater that can't apply it refuses the manifest.
+static const uint8_t MOTA_CODEC_DETOOLS_SEQUENTIAL_LZMA = 3;
 
 // Blocks of 128 to 1024 bytes (one to eight 128-byte fragments), at most 65535 of them.
 static const uint8_t MOTA_MIN_BLOCK_LOG2 = 7;

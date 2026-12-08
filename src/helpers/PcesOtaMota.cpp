@@ -197,7 +197,7 @@ MotaCheckResult motaCheck(MotaSource& src, MotaSignatureVerifier verifier, uint8
   if (memcmp(&mf[MF_APPROVAL], APPROVAL_NOT, sizeof(APPROVAL_NOT)) != 0) {
     return MOTA_ALREADY_APPROVED;
   }
-  if (info.codec > MOTA_CODEC_DETOOLS_INPLACE) {
+  if (info.codec > MOTA_CODEC_DETOOLS_SEQUENTIAL_LZMA) {
     return MOTA_BAD_CODEC;
   }
   bool full_flag = info.isFull();

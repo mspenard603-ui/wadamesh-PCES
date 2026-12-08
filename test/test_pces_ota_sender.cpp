@@ -821,6 +821,42 @@ static void testCleanTransfer() {
   }
 }
 
+// Codec 3 (detools sequential with LZMA): the file passes the checks and its blocks go as they are.
+// A repeater that applies it stages the file; one that can't refuses the manifest, and the session
+// stops on that.
+static void testCodecLzma() {
+  for (int can = 1; can >= 0; can--) {
+    SimIo io;
+    OtaSender s(io);
+    io.sender = &s;
+    if (can) {
+      delete io.rx;
+      io.rx = new PcesOta();
+      io.rx->begin(&io.store, &io.self, ALL_CODECS | PCES_OTA_CODEC_BIT(mesh::ota::CODEC_DETOOLS_SEQUENTIAL_LZMA));
+    }
+    Mota m = makeMota(3 * 1024 + 300, 10, MOTA_CODEC_DETOOLS_SEQUENTIAL_LZMA, io.self.fw.body_hash, 12, false);
+    io.file = &m.bytes;
+    MotaInfo info;
+    CHECK(check(m.bytes, info) == MOTA_OK);
+    CHECK(info.codec == MOTA_CODEC_DETOOLS_SEQUENTIAL_LZMA);
+    CHECK(!info.isFull());
+    CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+    s.resume();
+    runUntil(io, s, 6 * 3600 * 1000u, PH_COMPLETE, PH_COMPLETE);
+    if (can) {
+      CHECK(s.phase() == PH_COMPLETE);
+      CHECK(stagedEquals(io, m));
+    } else {
+      CHECK(s.phase() == PH_STOPPED);
+      CHECK(s.stopReason() == STOP_BAD_MANIFEST);
+    }
+  }
+  // Codec 4 is still unknown.
+  Mota bad = makeMota(3 * 1024 + 300, 10, 4, NULL, 13, false);
+  MotaInfo info;
+  CHECK(check(bad.bytes, info) == MOTA_BAD_CODEC);
+}
+
 // The first MANIFEST half's answer is lost, the second's moves the session on: the window ends at
 // once instead of waiting out the timeout for the first.
 static void testManifestWindowEndsEarly() {
@@ -1577,6 +1613,7 @@ int main(int argc, char** argv) {
   testLateAnswerCancelsQuietRest();
   testLateLogin();
   testManifestWindowEndsEarly();
+  testCodecLzma();
   testProbe();
   testStops();
   testQuietAndDay();

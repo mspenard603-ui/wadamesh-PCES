@@ -291,7 +291,10 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
   - sha2-256;
   - every block against its leaf, and the leaves against the merkle root;
   - no `FFFFFFFF` leaf, and the approval field;
-  - the codec against the flags;
+  - the codec against the flags: 0 is a full image (flags bit 0 set); 1, 2 and 3 are deltas
+    (bit 0 clear), 3 being a detools sequential patch compressed with LZMA (ESP32 repeaters on
+    PCES v1.1.3 and later). Any other codec is refused. The sender never decodes the payload; a
+    repeater that can't apply the codec answers MANIFEST with "bad manifest", and the send stops.
   - a full image's hash, and the signature when there is one.
 
   The file is read from the card block by block, so it may be larger than RAM.
