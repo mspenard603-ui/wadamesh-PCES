@@ -7,19 +7,6 @@
 
 <p align="center"><b>A real touchscreen UI for your mesh radio.</b> &middot; open source &middot; GPL-3.0</p>
 
-> **This fork adds PCES.** It is wadamesh beta_106 plus a client for **PCES**, the Path
-> Computation Element Service a Commsol station offers on air: ask it for the best route to a
-> node and install it, and send firmware updates to PCES repeaters over the mesh. T-Deck builds
-> are on the [releases page](https://github.com/mspenard603-ui/wadamesh-PCES/releases); the
-> details are in **[PCES.md](PCES.md)**. Not an official wadamesh release.
->
-> | Choose a favourite as the target | The PCES server's best route, installed | Contacts show the route's score |
-> |:---:|:---:|:---:|
-> | ![Target picker](docs/pces/pces-1-pick.png) | ![Route installed](docs/pces/pces-4-installed.png) | ![PCES badge in Contacts](docs/pces/pces-6-contacts.png) |
-> | ![Target chosen](docs/pces/pces-2-target.png) | ![Asking the server](docs/pces/pces-3-running.png) | ![The score](docs/pces/pces-5-answer.png) |
->
-> Screenshots from the wadamesh simulator at the T-Deck's 320x240, with its demo PCES station.
-
 Touch-UI [MeshCore](https://github.com/meshcore-dev/MeshCore) companion-radio
 firmware for the **LilyGo T-Deck / T-Deck Plus**, **Heltec V4 + TFT** and other boards
 (ESP32-S3).
