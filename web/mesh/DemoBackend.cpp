@@ -20,6 +20,7 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/BaseChatMesh.h>
 #include <helpers/TxtDataHelpers.h>
+#include <helpers/esp32/TouchPrefsStore.h>
 #include <vector>
 #include <array>
 #include <string>
@@ -139,6 +140,10 @@ public:
         demoKey("Hilltop Repeater", k); memcpy(c.out_path, k, 2);
         demoKey("Ridge Repeater", k);   memcpy(c.out_path + 2, k, 2);
         c.out_path_len = (uint8_t)((1 << 6) | 2);
+      }
+      // The PCES target picker lists favourites only: star Diego for the tour.
+      if (pe && pe[0] == '1' && strcmp(d.name, "Diego") == 0) {
+        touchPrefsSetFavorite(c.id.pub_key, true);
       }
       ev.beContact(c, false, 0);
     }

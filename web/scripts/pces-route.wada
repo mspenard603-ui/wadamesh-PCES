@@ -16,7 +16,7 @@ tap 621 75
 wait 1500
 tap 400 162
 wait 1200
-tap 400 446
+tap 400 190
 wait 1200
 shot pces-t4-target
 tap 400 262

@@ -1,0 +1,34 @@
+# PCES best-path test at the T-Deck's 320x240, for the README screenshots (docs/pces/):
+#   WADA_DATA_DIR=$(mktemp -d) WADA_DEMO_PCES=1 web/build-host/wadamesh-host --headless --size 320x240 \
+#     --script web/scripts/pces-route-tdeck.wada --shots docs/pces
+# Skip setup, open the drawer, PCES, pick Diego (a favourite in the demo), Find Best Route,
+# then Contacts with the "PCES 60" badge.
+wait 5000
+tap 60 208
+wait 2500
+drag 160 215 160 60 400
+wait 1500
+tap 260 160
+wait 1500
+tap 160 162
+wait 1200
+shot pces-1-pick
+tap 160 190
+wait 1200
+shot pces-2-target
+drag 160 200 160 60 400
+wait 1000
+tap 160 130
+wait 6000
+shot pces-3-running
+wait 16000
+shot pces-4-installed
+drag 160 200 160 60 400
+wait 1000
+shot pces-5-answer
+tap 18 30
+wait 1500
+tap 95 215
+wait 2000
+shot pces-6-contacts
+quit
