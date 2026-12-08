@@ -242,6 +242,16 @@ struct OtaApp {
   // What the screen last showed, to rebuild it only on a change.
   uint32_t shown_signature;
   uint32_t label_refresh_ms;
+
+  // The install's confirm outcome last seen (OtaConfirmOutcome), so a change shows a toast once.
+  bool confirm_outcome_known;
+  uint8_t confirm_outcome;
+};
+
+enum OtaConfirmOutcome : uint8_t {
+  OTA_CONFIRM_PENDING = 0,
+  OTA_CONFIRM_DONE,
+  OTA_CONFIRM_UNANSWERED,
 };
 
 static OtaApp* s_ota = nullptr;
@@ -328,6 +338,7 @@ void otaLoadSaved() {
   st.file_name[pces_ota::FILE_NAME_LEN - 1] = 0;
   otaCheckFile(st.file_name);
   s_ota->sender = new pces_ota::OtaSender(*s_ota_io);
+  s_ota->confirm_outcome_known = false;
   bool ok = s_ota->check == pces_ota::MOTA_OK && s_ota->sender->load(st, s_ota->info);
   if (!ok) {
     otaDeleteSender();
@@ -427,6 +438,36 @@ bool otaOnCliReply(const ContactInfo& contact, const char* text) {
 
 // ---- the service tick ---------------------------------------------------------------------
 
+// After the install: the confirming logins, and how setting the clock went.
+void otaRenderConfirm(lv_obj_t* card, const pces_ota::OtaSenderState& st) {
+  char buf[96];
+  bool confirming = st.install_step == pces_ota::INS_CONFIRM_WAIT || st.install_step == pces_ota::INS_CONFIRM_LOGIN;
+  if (confirming) {
+    snprintf(buf, sizeof(buf), TR("%u of %u tried"), (unsigned)st.confirm_tries, (unsigned)pces_ota::CONFIRM_TRIES);
+    setInfoRow(card, TR("Confirm logins"), buf);
+  }
+  if (st.confirmed) {
+    snprintf(buf, sizeof(buf), TR("Yes, admin login %u"), (unsigned)st.confirm_tries);
+    setInfoRow(card, TR("Confirmed"), buf);
+  }
+  switch ((pces_ota::ClockResult)st.clock_result) {
+    case pces_ota::CLOCK_SET:
+      setInfoRow(card, TR("Its clock"), TR("Set"));
+      break;
+    case pces_ota::CLOCK_ALREADY_LATER:
+      setInfoRow(card, TR("Its clock"), TR("Already set later"));
+      break;
+    case pces_ota::CLOCK_NO_ANSWER:
+      setInfoRow(card, TR("Its clock"), TR("No answer: send `clock sync` on it"));
+      break;
+    case pces_ota::CLOCK_REFUSED:
+      setInfoRow(card, TR("Its clock"), TR("Refused (see the log): send `clock sync` on it"));
+      break;
+    default:
+      break;
+  }
+}
+
 // The install step in words. The login step names what follows it.
 const char* otaInstallStepText(pces_ota::InstallStep step, uint8_t next) {
   switch (step) {
@@ -440,10 +481,20 @@ const char* otaInstallStepText(pces_ota::InstallStep step, uint8_t next) {
       if (next == pces_ota::INS_SEND) {
         return TR("Logging in again, then `ota install` again");
       }
+      if (next == pces_ota::INS_SEND_TIME) {
+        return TR("Logging in again, then its clock");
+      }
       return TR("Logging in again, then `ver`");
     case pces_ota::INS_SEND_VER:
     case pces_ota::INS_WAIT_VER:
       return TR("Asking its version (`ver`)");
+    case pces_ota::INS_CONFIRM_WAIT:
+      return TR("Waiting for it to restart, then logging in to confirm");
+    case pces_ota::INS_CONFIRM_LOGIN:
+      return TR("Logging in to confirm the new image");
+    case pces_ota::INS_SEND_TIME:
+    case pces_ota::INS_WAIT_TIME:
+      return TR("Setting its clock (`time`)");
     default:
       return "";
   }
@@ -462,11 +513,36 @@ uint32_t otaSignature() {
     sig = sig * 31 + s->state().answers;
     sig = sig * 31 + s->state().windows_sent;
     sig = sig * 31 + s->state().install_step;
+    sig = sig * 31 + s->state().confirm_tries;
     sig = sig * 31 + (s->repeaterInfo().known ? 1 : 0);
   } else {
     sig = sig * 31 + 7;
   }
   return sig;
+}
+
+// Tells the operator, wherever they are on the device, when the install was confirmed or when
+// nothing logged in within the hour. The outcome the session already had when it was loaded
+// is not announced again.
+void otaAnnounceConfirm() {
+  pces_ota::OtaSender* s = s_ota->sender;
+  uint8_t outcome = OTA_CONFIRM_PENDING;
+  if (s->state().confirmed) {
+    outcome = OTA_CONFIRM_DONE;
+  } else if (s->phase() == pces_ota::PH_STOPPED && s->stopReason() == pces_ota::STOP_CONFIRM_UNANSWERED) {
+    outcome = OTA_CONFIRM_UNANSWERED;
+  }
+  bool changed = s_ota->confirm_outcome_known && outcome != s_ota->confirm_outcome;
+  s_ota->confirm_outcome_known = true;
+  s_ota->confirm_outcome = outcome;
+  if (!changed || !g_lv.task) {
+    return;
+  }
+  if (outcome == OTA_CONFIRM_DONE) {
+    g_lv.task->showAlert(TR("Firmware update: the repeater took the login, so it keeps the new image"), 4000);
+  } else if (outcome == OTA_CONFIRM_UNANSWERED) {
+    g_lv.task->showAlert(TR("Firmware update: no login answered within the hour after the install"), 4000);
+  }
 }
 
 void otaTimerCb(lv_timer_t*) {
@@ -475,6 +551,7 @@ void otaTimerCb(lv_timer_t*) {
   }
   if (s_ota->sender) {
     s_ota->sender->tick();
+    otaAnnounceConfirm();
     g_pces_ota_tx_hold = s_ota->sender->holdActive();
     the_mesh.uiOtaProtect(s_ota->sender->state().repeater_pub, otaSessionRunning());
   } else {
@@ -755,6 +832,7 @@ void otaStartCb(lv_event_t* e) {
   s_ota_io->setFile(s_ota->file_name);
   memcpy(s_ota_io->pub, c->id.pub_key, PUB_KEY_SIZE);
   s_ota->sender = new pces_ota::OtaSender(*s_ota_io);
+  s_ota->confirm_outcome_known = false;
   bool ok = s_ota->sender->startNew(s_ota->info, s_ota->file_name, c->id.pub_key, route,
                                     kOtaBudgets[s_ota->budget_idx]);
   if (!ok) {
@@ -1098,9 +1176,10 @@ void otaRenderSession() {
     setInfoRow(card, TR("It reports"), st.installed_version);
   }
   if (st.install_step != pces_ota::INS_NONE) {
-    // "Installing" covers several minutes: say which step it is on.
+    // "Installing" covers up to an hour: say which step it is on.
     setInfoRow(card, TR("Step"), otaInstallStepText((pces_ota::InstallStep)st.install_step, st.install_next));
   }
+  otaRenderConfirm(card, st);
 
   snprintf(buf, sizeof(buf), "%u / %u", (unsigned)st.blocks_present, (unsigned)st.block_count);
   setInfoRow(card, TR("Blocks staged"), buf);
@@ -1151,8 +1230,9 @@ void otaRenderSession() {
     otaRenderPassword(act);
     setButton(act, UI_ICON_CHECK, buf, otaInstallCb, nullptr, SET_PRIMARY);
     setNote(act, "Staged and checked on the repeater. Installing restarts it; nothing is sent until you "
-                 "confirm. After it restarts this device logs in again (on ESP32 that keeps the new image) "
-                 "and asks its version.");
+                 "confirm. After it restarts this device logs in to confirm it (an ESP32 repeater keeps a "
+                 "new image only after an admin login within the hour), sets its clock and asks its "
+                 "version.");
   } else if (!ended) {
     if (s->paused()) {
       otaRenderPassword(act);

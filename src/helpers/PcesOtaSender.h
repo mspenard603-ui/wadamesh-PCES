@@ -136,6 +136,7 @@ enum StopReason : uint8_t {
   STOP_ABORT_UNANSWERED,   // the operator aborted; the repeater never confirmed it
   STOP_INSTALL_REFUSED,    // `ota install` answered an error
   STOP_INSTALL_UNANSWERED, // `ota install` and `ver` never answered
+  STOP_CONFIRM_UNANSWERED, // no admin login answered in the hour after the install
 };
 
 const char* phaseText(OtaPhase p);
@@ -150,10 +151,29 @@ enum InstallStep : uint8_t {
   INS_LOGIN,           // log in again (on ESP32 this keeps the new image)
   INS_SEND_VER,
   INS_WAIT_VER,
+  INS_CONFIRM_WAIT,    // after the OK: waiting for the next confirming login
+  INS_CONFIRM_LOGIN,   // a confirming login (an ESP32 repeater keeps the new image only after one)
+  INS_SEND_TIME,       // send `time <unix>`: the restart may have reset the repeater's clock
+  INS_WAIT_TIME,
 };
 
+// How setting the repeater's clock after the install went.
+enum ClockResult : uint8_t {
+  CLOCK_NOT_TRIED = 0,
+  CLOCK_SET,           // `OK - clock set`
+  CLOCK_ALREADY_LATER, // `clock cannot go backwards`: it was already set later, which is as good
+  CLOCK_NO_ANSWER,     // the operator sends `clock sync`
+  CLOCK_REFUSED,       // another answer: see the log
+};
+
+// The confirming logins after the install (section 7, "Confirm"): the first about 90 s after the
+// OK, then a minute apart a few times, then 5 minutes apart, all within the hour.
+static const uint8_t CONFIRM_TRIES = 13;
+// When confirming login number `index` (from 0) is due, in seconds after the OK.
+uint32_t confirmTryOffsetS(uint8_t index);
+
 // What is kept across a restart of the sender (saved in NVS by the device). Plain old data.
-static const uint8_t STATE_VERSION = 1;
+static const uint8_t STATE_VERSION = 2;
 static const uint32_t FILE_NAME_LEN = 64;
 static const uint32_t VERSION_TEXT_LEN = 48;
 
@@ -184,6 +204,11 @@ struct OtaSenderState {
   uint32_t windows_sent;
   uint32_t answers;               // windows with at least one answer
   char installed_version[VERSION_TEXT_LEN];   // the repeater's `ver` after the install
+  uint32_t confirm_start_unix;    // the install's OK: the confirming logins count from it
+  uint8_t confirm_tries;          // confirming logins sent
+  uint8_t confirmed;              // a confirming login was answered
+  uint8_t time_tries;             // `time` commands sent
+  uint8_t clock_result;           // ClockResult
 };
 
 // What the last INFO said, for the screen.
@@ -418,6 +443,7 @@ private:
   uint32_t _install_wait_until_ms;
   uint8_t _cli_seq;
   uint8_t _install_tries;    // logins or `ver` tried in the current install step
+  bool _confirm_login;       // the login window is a confirming login after the install
   char _cli_prefix[4];
   char _cli_reply[96];
 
@@ -469,6 +495,10 @@ private:
   void afterInfo(const uint8_t* a, uint32_t len);
   void handleDataAnswer(const uint8_t* a, uint8_t rstate);
   void startInstallLogin(InstallStep next);
+  void resumeInstall();
+  void startConfirm(uint32_t start_unix);
+  void tickConfirmWait();
+  void tickClockReply();
 
   uint32_t nextMissingBlock(uint32_t from) const;
   void setPresent(uint32_t block);

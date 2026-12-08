@@ -260,6 +260,13 @@ public:
   bool rep_guest_only;
   bool rep_install_done;
   uint32_t rep_fw_version;
+  // After `ota install` the repeater restarts: silent for rep_boot_ms, then running the new image
+  // pending verify until an admin login (CLI commands don't confirm it).
+  uint32_t rep_boot_ms;
+  uint32_t rep_up_at_ms;
+  bool rep_pending_verify;
+  uint32_t rep_clock;            // set by `time`
+  bool drop_time_replies;
 
   // What happened.
   int replay_drops;
@@ -288,6 +295,8 @@ public:
         loss_out(0), loss_back(0), repeater_silent(false), rx(NULL), rep_last_ts(0),
         rep_knows_us(false), rep_route_known(false), rep_admin_password_ok(true),
         rep_guest_only(false), rep_install_done(false), rep_fw_version(0x01120000),
+        rep_boot_ms(60000), rep_up_at_ms(0), rep_pending_verify(false), rep_clock(0),
+        drop_time_replies(false),
         replay_drops(0), floods(0), requests(0), fragments_sent(0), logins(0), seeds(0),
         cli_sent(0), force_flood_next(false), drop_next_answer(false), drop_cli_replies(false),
         tx_reports(true), tx_delay_ms(200), answer_delay_ms(800), login_delay_ms(1500) {
@@ -310,6 +319,8 @@ public:
     rx->begin(&store, &self, ALL_CODECS);
   }
   ~SimIo() { delete rx; }
+
+  bool booting() const { return ms < rep_up_at_ms; }
 
   void rebootRepeater() {
     delete rx;
@@ -399,7 +410,7 @@ public:
     reportTx(TX_LOGIN);
     uint32_t t = uniqueTime();
     ts = uniqueTime();   // as the device does: a value at least as new as the login's
-    if (repeater_silent || chance(loss_out)) {
+    if (repeater_silent || booting() || chance(loss_out)) {
       return r;
     }
     if (t <= rep_last_ts) {
@@ -409,6 +420,9 @@ public:
     rep_last_ts = t;
     bool ok = rep_admin_password_ok;
     rep_knows_us = true;
+    if (ok && !rep_guest_only) {
+      rep_pending_verify = false;   // an admin login keeps the new image
+    }
     Delivery d;
     d.kind = 1;
     d.ok = ok;
@@ -436,7 +450,7 @@ public:
       fragments_sent++;
     }
     tag = uniqueTime();
-    if (repeater_silent || chance(loss_out)) {
+    if (repeater_silent || booting() || chance(loss_out)) {
       return r;
     }
     if (tag <= rep_last_ts) {
@@ -483,7 +497,7 @@ public:
     cli_log.push_back(text);
     uint32_t t = uniqueTime();
     ts = uniqueTime();
-    if (repeater_silent || chance(loss_out) || t <= rep_last_ts) {
+    if (repeater_silent || booting() || chance(loss_out) || t <= rep_last_ts) {
       return r;
     }
     rep_last_ts = t;
@@ -499,12 +513,26 @@ public:
         rx->abort();
         rep_install_done = true;
         rep_fw_version = PCES_V1_1_0;
+        rep_up_at_ms = ms + rep_boot_ms;
+        rep_pending_verify = true;
+        rep_clock = 0;   // no battery-backed clock
       }
     } else if (body == "ver") {
       if (rep_install_done) {
         reply = "v1.18.0-pces_v1.1.0 (Build: 6 Dec 2026)";
       } else {
         reply = "v1.18.0 (Build: 1 Dec 2026)";
+      }
+    } else if (body.compare(0, 5, "time ") == 0) {
+      uint32_t t_set = (uint32_t)strtoul(body.c_str() + 5, NULL, 10);
+      if (t_set < rep_clock) {
+        reply = "Err - clock cannot go backwards";
+      } else {
+        rep_clock = t_set;
+        reply = "OK - clock set: 12:00 - 8/12/2026 UTC";
+      }
+      if (drop_time_replies) {
+        return r;
       }
     } else {
       reply = "Err - unknown";
@@ -1405,15 +1433,130 @@ static void testInstall(bool lose_first_reply) {
   CHECK(s.phase() == PH_INSTALLED);
   CHECK(io.logins > logins);   // logged in again after the restart (keeps an ESP32 image)
   CHECK(strstr(s.state().installed_version, "pces_v1.1.0") != NULL);
+  CHECK(s.state().confirmed);
+  CHECK(!io.rep_pending_verify);
+  CHECK(s.state().clock_result == CLOCK_SET);
+  CHECK(io.rep_clock >= CLOCK_START);
   if (lose_first_reply) {
-    // `ota install` again, answered "nothing complete staged", then `ver`.
-    CHECK(io.cli_sent == 3);
+    // `ota install` again, answered "nothing complete staged", then `time` and `ver`.
+    CHECK(io.cli_sent == 4);
   } else {
-    CHECK(io.cli_sent == 2);
+    CHECK(io.cli_sent == 3);
   }
   for (size_t i = 0; i < io.cli_log.size(); i++) {
     printf("  cli: %s\n", io.cli_log[i].c_str());
   }
+}
+
+// Brings a session to PH_COMPLETE and confirms the install; returns when `ota install` has gone.
+static void stageAndInstall(SimIo& io, OtaSender& s, Mota& m) {
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  CHECK(s.startNew(info, "t.mota", REPEATER_PUB, oneRelay(), 60));
+  s.resume();
+  runUntil(io, s, 3600000, PH_COMPLETE, PH_COMPLETE);
+  CHECK(s.phase() == PH_COMPLETE);
+  s.confirmInstall();
+  for (int i = 0; i < 300 && io.cli_sent == 0; i++) {
+    io.step(100);
+  }
+  CHECK(io.rep_install_done);
+}
+
+// The confirming logins' schedule: 90 s after the OK, a minute apart, then 5 minutes apart, the
+// last well inside the hour.
+static void testConfirmSchedule() {
+  CHECK(confirmTryOffsetS(0) == 90);
+  CHECK(confirmTryOffsetS(1) == 150);
+  CHECK(confirmTryOffsetS(4) == 330);
+  CHECK(confirmTryOffsetS(5) == 630);
+  CHECK(confirmTryOffsetS(CONFIRM_TRIES - 1) < 3600);
+}
+
+// A repeater that takes 7 minutes to come back: the confirming logins keep trying, the one after
+// it is up confirms the image, and then the clock and `ver`.
+static void testConfirmSlowBoot() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  io.rep_boot_ms = 7 * 60 * 1000;
+  Mota m = makeMota(3 * 1024, 10, MOTA_CODEC_FULL, NULL, 1, false);
+  stageAndInstall(io, s, m);
+  uint32_t ok_ms = io.ms;
+  int logins = io.logins;
+  int seeds = io.seeds;
+  runUntil(io, s, 3600000, PH_INSTALLED, PH_INSTALLED);
+  CHECK(s.phase() == PH_INSTALLED);
+  CHECK(s.state().confirmed);
+  CHECK(!io.rep_pending_verify);
+  // 90, 150, 210, 270, 330 s fail; 630 s is past the 7 minutes and answers.
+  CHECK(s.state().confirm_tries == 6);
+  CHECK(io.logins - logins == 6);
+  CHECK(io.seeds > seeds);   // reverse(P) after the confirming login
+  CHECK(io.ms - ok_ms > 630000);
+  CHECK(s.state().clock_result == CLOCK_SET);
+  CHECK(io.logContains("the install is confirmed"));
+}
+
+// Nothing answers in the hour after the OK: 13 logins, then the session stops and says so.
+static void testConfirmNeverAnswered() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  io.rep_boot_ms = 2 * 3600 * 1000;
+  Mota m = makeMota(3 * 1024, 10, MOTA_CODEC_FULL, NULL, 1, false);
+  stageAndInstall(io, s, m);
+  uint32_t ok_ms = io.ms;
+  int logins = io.logins;
+  runUntil(io, s, 3 * 3600000u, PH_STOPPED, PH_STOPPED);
+  CHECK(s.phase() == PH_STOPPED);
+  CHECK(s.stopReason() == STOP_CONFIRM_UNANSWERED);
+  CHECK(io.logins - logins == CONFIRM_TRIES);
+  CHECK(io.ms - ok_ms >= 3600000);
+  CHECK(io.ms - ok_ms < 3700000);
+  CHECK(io.rep_pending_verify);
+}
+
+// `time` never answered: the install still ends, and the screen asks for `clock sync`.
+static void testClockUnanswered() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  io.drop_time_replies = true;
+  Mota m = makeMota(3 * 1024, 10, MOTA_CODEC_FULL, NULL, 1, false);
+  stageAndInstall(io, s, m);
+  runUntil(io, s, 3600000, PH_INSTALLED, PH_INSTALLED);
+  CHECK(s.phase() == PH_INSTALLED);
+  CHECK(s.state().confirmed);
+  CHECK(s.state().clock_result == CLOCK_NO_ANSWER);
+  CHECK(s.state().time_tries == 3);
+}
+
+// Paused while confirming: Resume goes on with the logins, counted from the OK as before.
+static void testConfirmResume() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  io.rep_boot_ms = 5 * 60 * 1000;
+  Mota m = makeMota(3 * 1024, 10, MOTA_CODEC_FULL, NULL, 1, false);
+  stageAndInstall(io, s, m);
+  for (int i = 0; i < 2000; i++) {
+    io.step(100);   // 200 s: two tries gone
+  }
+  CHECK(s.state().install_step == INS_CONFIRM_WAIT || s.state().install_step == INS_CONFIRM_LOGIN);
+  uint8_t tries = s.state().confirm_tries;
+  CHECK(tries >= 2);
+  s.pause();
+  for (int i = 0; i < 600; i++) {
+    io.step(100);
+  }
+  s.resume();
+  runUntil(io, s, 3600000, PH_INSTALLED, PH_INSTALLED);
+  CHECK(s.phase() == PH_INSTALLED);
+  CHECK(s.state().confirmed);
+  CHECK(s.state().confirm_tries > tries);
+  CHECK(!io.rep_pending_verify);
 }
 
 // Other transmissions are held while a window is open, and not between windows.
@@ -1619,6 +1762,11 @@ int main(int argc, char** argv) {
   testQuietAndDay();
   testInstall(false);
   testInstall(true);
+  testConfirmSchedule();
+  testConfirmSlowBoot();
+  testConfirmNeverAnswered();
+  testClockUnanswered();
+  testConfirmResume();
   testHoldFlag();
   testLossyWithReboots(1, 0.10, 0.25);
   testLossyWithReboots(2, 0.20, 0.35);

@@ -359,10 +359,21 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
   file again, logs in, and asks INFO, which says where the transfer stands.
 - **Install.** It is never automatic. When every block is staged, **Install vX.Y.Z...** shows the
   version and asks to confirm, then sends `ota install`.
-  - On `OK`: it waits 2 minutes, logs in again (on ESP32 this keeps the new image), and sends
-    `ver`.
-  - On no answer: it waits, logs in, and sends `ota install` again.
-  - On `Err - nothing complete staged`: an earlier install ran; it logs in and sends `ver`.
+  - On `OK`: it confirms the install itself, so nobody has to log in by hand. An ESP32 repeater
+    boots a new image pending verify and keeps it only after an admin login over LoRa within the
+    hour; CLI commands don't count. About 90 s after the `OK` it logs in as admin along P, with
+    reverse(P) sent after the login. With no answer (the repeater may still be booting) it tries
+    again a minute apart four times, then 5 minutes apart: 13 logins in all, the last 45½ minutes
+    after the `OK`. A toast says when one was answered, or that none was within the hour (the
+    session then stops). From PCES v1.1.8 the repeater may already have confirmed itself on its
+    own advert relayed; the login does no harm then, nor on nRF52.
+  - Then it sets the repeater's clock, `time <unix seconds>` (the restart can reset it): up to
+    3 tries a minute apart. `clock cannot go backwards` is as good as set. With no answer the
+    screen says to send `clock sync` on it. Then `ver`.
+  - On no answer to `ota install`: it waits, logs in, and sends `ota install` again.
+  - On `Err - nothing complete staged`: an earlier install ran; it confirms at once, then the clock
+    and `ver`.
+  - Resume or a restart during the confirming logins goes on with them, counted from the `OK`.
 - **Log.** Each session event is appended to `/OTA/ota_log.csv` on the SD card (`utc, unix,
   uptime_ms, event, detail`): start, resume, pause and the repeater's name; every login (route,
   timestamp, answer delay), PATH packet and window (the op, or the block and its fragments, and
@@ -390,7 +401,9 @@ file's header): `test/test_pces_ota_sender.cpp`. It covers:
 - a clean transfer, staged byte for byte;
 - the probe;
 - the stop rules, and the quiet spell and 24-hour stop;
-- install with and without a lost answer;
+- install with and without a lost answer; the confirming logins with a repeater that takes 7
+  minutes to boot, one that never answers (13 logins, then the stop at the hour), and a pause
+  in the middle; `time` unanswered;
 - the transmission hold;
 - lossy runs (5 to 50 % lost each way) with a repeater reboot and a sender restart in the middle.
 

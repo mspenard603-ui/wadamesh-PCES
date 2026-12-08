@@ -70,6 +70,18 @@ const uint32_t ABORT_GAP_MS = 30000;
 const uint32_t INSTALL_REBOOT_WAIT_MS = 120000;
 const uint8_t INSTALL_TRIES = 3;
 
+// The confirming logins (see confirmTryOffsetS): the first this long after the OK, the next
+// CONFIRM_FAST_TRIES - 1 a minute apart, the rest 5 minutes apart, and none after the hour.
+const uint32_t CONFIRM_FIRST_DELAY_S = 90;
+const uint8_t CONFIRM_FAST_TRIES = 5;
+const uint32_t CONFIRM_FAST_GAP_S = 60;
+const uint32_t CONFIRM_SLOW_GAP_S = 300;
+const uint32_t CONFIRM_LIMIT_S = 3600;
+
+// Setting the repeater's clock after the install: this many tries, a minute apart.
+const uint8_t TIME_TRIES = 3;
+const uint32_t TIME_RETRY_MS = 60000;
+
 const uint32_t MS_PER_S = 1000;
 const uint32_t S_PER_HOUR = 3600;
 
@@ -177,6 +189,14 @@ static OtaPhase phaseForOp(uint8_t op) {
   return PH_NONE;
 }
 
+uint32_t confirmTryOffsetS(uint8_t index) {
+  if (index < CONFIRM_FAST_TRIES) {
+    return CONFIRM_FIRST_DELAY_S + CONFIRM_FAST_GAP_S * index;
+  }
+  uint32_t fast_end = CONFIRM_FIRST_DELAY_S + CONFIRM_FAST_GAP_S * (CONFIRM_FAST_TRIES - 1);
+  return fast_end + CONFIRM_SLOW_GAP_S * (index - (CONFIRM_FAST_TRIES - 1));
+}
+
 const char* phaseText(OtaPhase p) {
   switch (p) {
     case PH_NONE: return "No session";
@@ -224,6 +244,10 @@ const char* stopText(StopReason r) {
     case STOP_ABORT_UNANSWERED: return "Abort sent, never confirmed: use `ota abort` at the repeater.";
     case STOP_INSTALL_REFUSED: return "The repeater refused the install.";
     case STOP_INSTALL_UNANSWERED: return "No answer after the install: check the repeater.";
+    case STOP_CONFIRM_UNANSWERED:
+      return "No admin login was answered in the hour after the install. An ESP32 repeater goes back "
+             "to its old image then, unless it confirmed itself (PCES v1.1.8 and later): check "
+             "`ota status` on it.";
   }
   return "?";
 }
@@ -248,7 +272,8 @@ OtaSender::OtaSender(OtaSenderIo& io)
       _next_window_ms(0),
       _install_wait_until_ms(0),
       _cli_seq(0),
-      _install_tries(0) {
+      _install_tries(0),
+      _confirm_login(false) {
   memset(&_st, 0, sizeof(_st));
   memset(&_file, 0, sizeof(_file));
   memset(&_info_seen, 0, sizeof(_info_seen));
@@ -426,14 +451,7 @@ void OtaSender::resume() {
     return;   // nothing goes on air until the operator confirms the install
   }
   if (_st.install_step != INS_NONE) {
-    // The install had begun: log in again (on ESP32 that keeps a new image), then go on: `ver`
-    // when `ota install` was answered OK, else `ota install` again (an earlier install that ran
-    // answers "nothing complete staged", and `ver` follows).
-    if (_st.install_ok_seen) {
-      startInstallLogin(INS_SEND_VER);
-    } else {
-      startInstallLogin(INS_SEND);
-    }
+    resumeInstall();
     return;
   }
   if (p == PH_QUIET_WAIT) {
@@ -445,6 +463,34 @@ void OtaSender::resume() {
   } else {
     beginLogin(PH_INFO);
   }
+}
+
+// The install had begun when the session was paused or the sender restarted. Before the install
+// was confirmed: the confirming logins go on, counted from the OK as before. After it: log in
+// again, then the clock and `ver` (or what was left of them). Before any OK: log in, then
+// `ota install` again (an earlier install that ran answers "nothing complete staged").
+void OtaSender::resumeInstall() {
+  InstallStep step = (InstallStep)_st.install_step;
+  bool confirming = step == INS_CONFIRM_WAIT || step == INS_CONFIRM_LOGIN;
+  if (_st.install_ok_seen && !_st.confirmed) {
+    if (confirming && _st.confirm_start_unix != 0) {
+      _st.install_step = INS_CONFIRM_WAIT;
+      setPhase(PH_INSTALL);
+    } else {
+      startConfirm(_io.unixNow());
+    }
+    return;
+  }
+  if (_st.confirmed) {
+    bool clock_done = _st.clock_result != CLOCK_NOT_TRIED;
+    if (clock_done) {
+      startInstallLogin(INS_SEND_VER);
+    } else {
+      startInstallLogin(INS_SEND_TIME);
+    }
+    return;
+  }
+  startInstallLogin(INS_SEND);
 }
 
 void OtaSender::pause() {
@@ -490,6 +536,11 @@ void OtaSender::confirmInstall() {
   _st.install_next = INS_NONE;
   _st.install_sends = 0;
   _st.install_ok_seen = 0;
+  _st.confirm_start_unix = 0;
+  _st.confirm_tries = 0;
+  _st.confirmed = 0;
+  _st.time_tries = 0;
+  _st.clock_result = CLOCK_NOT_TRIED;
   _install_tries = 0;
   _next_window_ms = _io.nowMs();
   logEvent("install", "confirmed by the operator");
@@ -895,7 +946,8 @@ void OtaSender::planWindowForPhase() {
   switch (p) {
     case PH_LOGIN:
       openWindow(WK_LOGIN, 0);
-      if (_st.logged_in_before) {
+      // A confirming login after the install is sent first, with reverse(P) after it (section 7).
+      if (_st.logged_in_before && !_confirm_login) {
         _win.login_step = LS_SEED_FIRST;
       } else {
         _win.login_step = LS_LOGIN;
@@ -950,6 +1002,7 @@ void OtaSender::logWindowPlan() {
 
 void OtaSender::beginLogin(OtaPhase after) {
   _after_login = after;
+  _confirm_login = false;
   _logged_in = false;
   setPhase(PH_LOGIN);
 }
@@ -1567,6 +1620,15 @@ void OtaSender::useLateLogin(bool ok, bool admin) {
   }
   noteAnswer();
   OtaPhase p = (OtaPhase)_st.phase;
+  bool confirm_waiting = p == PH_INSTALL && _st.install_step == INS_CONFIRM_WAIT;
+  if (_confirm_login && confirm_waiting && !_paused) {
+    // The repeater took the login, so it keeps the new image. reverse(P) wasn't seeded after it:
+    // an ordinary login (which seeds it first) comes before the clock.
+    logEvent("confirm", "the install is confirmed (a late answer to login try %u)", (unsigned)_st.confirm_tries);
+    _st.confirmed = 1;
+    startInstallLogin(INS_SEND_TIME);
+    return;
+  }
   bool waiting = p == PH_LOGIN || p == PH_QUIET_WAIT;
   bool seeded = _st.logged_in_before && _io.routeIs(_st.route);
   if (_paused || !waiting || !seeded || _after_login == PH_INSTALL) {
@@ -1637,9 +1699,10 @@ void OtaSender::tickLogin() {
       bool replaced = !_io.routeIs(_st.route);
       _st.logged_in_before = 1;
       _logged_in = true;
-      if (first || replaced) {
-        // The answer flooded back (or something replaced the route): set P again and seed
-        // reverse(P), after the stack's own PATH reply has gone.
+      if (first || replaced || _confirm_login) {
+        // The answer flooded back (or something replaced the route), or this is a confirming
+        // login after the install: set P again and seed reverse(P), after the stack's own PATH
+        // reply has gone.
         _win.login_step = LS_WAIT_SEED;
         _win.next_send_ms = now + SEED_DELAY_MS;
         return;
@@ -1651,6 +1714,12 @@ void OtaSender::tickLogin() {
     if (reached(now, _win.deadline_ms)) {
       _win.open = false;
       logEvent("login", "no answer");
+      if (_after_login == PH_INSTALL && _confirm_login) {
+        // The repeater may still be booting: the next confirming login is due later.
+        _st.install_step = INS_CONFIRM_WAIT;
+        setPhase(PH_INSTALL);
+        return;
+      }
       if (_after_login == PH_INSTALL) {
         _install_tries++;
         if (_install_tries >= INSTALL_TRIES) {
@@ -1755,7 +1824,7 @@ bool OtaSender::onCliReply(const char* text) {
 
 // A CLI reply after its timeout. The install step has already taken the timeout as no reply, so
 // the reply is used where it changes the next step: an `ota install` that the repeater accepted
-// (after its restart, `ver` rather than `ota install` again), or the `ver` the step still waits
+// (confirm it rather than send `ota install` again), or the `time` or `ver` the step still waits
 // to send again.
 void OtaSender::useLateCliReply() {
   noteAnswer();
@@ -1766,8 +1835,16 @@ void OtaSender::useLateCliReply() {
   bool accepted = startsWith(_cli_reply, "OK") || startsWith(_cli_reply, "Err - already installing");
   if (step == INS_WAIT_REBOOT && _st.install_next == INS_SEND && accepted) {
     _st.install_ok_seen = 1;
-    _st.install_next = INS_SEND_VER;
-    logEvent("cli", "late reply used: `ver` after the restart");
+    logEvent("cli", "late reply used: the install ran, so confirm it");
+    startConfirm(_io.unixNow());
+    return;
+  }
+  bool time_sent = step == INS_SEND_TIME && _st.time_tries > 0;
+  if (time_sent && _st.clock_result == CLOCK_NOT_TRIED) {
+    // A late reply to `time`: the same as one in time.
+    _win.cli_answered = true;
+    logEvent("cli", "late reply used: the clock");
+    tickClockReply();
     return;
   }
   bool ver_sent = step == INS_SEND_VER && _install_tries > 0;
@@ -1791,9 +1868,80 @@ void OtaSender::concludeCli() {
   }
 }
 
+// The install ran: confirm it with admin logins (section 7, "Confirm"). An ESP32 repeater boots
+// the new image pending verify and keeps it only after an admin login over LoRa within the hour;
+// CLI commands don't count. On nRF52 the login does no harm. start_unix is when the OK came.
+void OtaSender::startConfirm(uint32_t start_unix) {
+  _st.confirm_start_unix = start_unix;
+  _st.confirm_tries = 0;
+  _st.confirmed = 0;
+  _st.install_step = INS_CONFIRM_WAIT;
+  logEvent("confirm", "logins to confirm the install, the first %lu s after the OK",
+           (unsigned long)CONFIRM_FIRST_DELAY_S);
+  setPhase(PH_INSTALL);
+}
+
+void OtaSender::tickConfirmWait() {
+  uint32_t now_unix = _io.unixNow();
+  uint32_t elapsed = 0;
+  if (now_unix > _st.confirm_start_unix) {
+    elapsed = now_unix - _st.confirm_start_unix;
+  }
+  if (elapsed >= CONFIRM_LIMIT_S) {
+    // The last try's answer could still have come late; the hour is up now.
+    stop(STOP_CONFIRM_UNANSWERED);
+    return;
+  }
+  if (_st.confirm_tries >= CONFIRM_TRIES) {
+    return;
+  }
+  if (elapsed < confirmTryOffsetS(_st.confirm_tries)) {
+    return;
+  }
+  if (!checkClockAndRoute()) {
+    return;
+  }
+  _st.confirm_tries++;
+  _st.install_step = INS_CONFIRM_LOGIN;
+  logEvent("confirm", "login try %u of %u, %lu s after the OK", (unsigned)_st.confirm_tries,
+           (unsigned)CONFIRM_TRIES, (unsigned long)elapsed);
+  _next_window_ms = _io.nowMs();
+  beginLogin(PH_INSTALL);
+  _confirm_login = true;
+}
+
+// The reply to `time <unix>`, or none.
+void OtaSender::tickClockReply() {
+  if (_win.cli_answered) {
+    _win.cli_answered = false;
+    if (startsWith(_cli_reply, "OK")) {
+      _st.clock_result = CLOCK_SET;
+    } else if (strstr(_cli_reply, "cannot go backwards") != NULL) {
+      _st.clock_result = CLOCK_ALREADY_LATER;
+    } else {
+      _st.clock_result = CLOCK_REFUSED;
+    }
+    _st.install_step = INS_SEND_VER;
+    _install_tries = 0;
+    save();
+    return;
+  }
+  if (_st.time_tries >= TIME_TRIES) {
+    _st.clock_result = CLOCK_NO_ANSWER;
+    logEvent("clock", "`time` never answered: the operator sends `clock sync`");
+    _st.install_step = INS_SEND_VER;
+    _install_tries = 0;
+    save();
+    return;
+  }
+  _st.install_step = INS_SEND_TIME;
+  _next_window_ms = _io.nowMs() + TIME_RETRY_MS;
+  save();
+}
+
 void OtaSender::startInstallLogin(InstallStep next) {
-  // Log in again before the next step: on ESP32 an admin login within 30 minutes keeps the new
-  // image, and the login seeds the route back after the repeater's restart.
+  // Log in again before the next step: the login seeds the route back after the repeater's
+  // restart (and on ESP32 it also confirms a new image).
   _st.install_step = INS_LOGIN;
   _st.install_next = next;
   _install_tries = 0;
@@ -1808,6 +1956,33 @@ void OtaSender::tickInstall() {
     // The login is done (the phase is PH_INSTALL again): the step after it.
     _st.install_step = _st.install_next;
     _install_tries = 0;
+    save();
+    return;
+  }
+  if (step == INS_CONFIRM_WAIT) {
+    tickConfirmWait();
+    return;
+  }
+  if (step == INS_CONFIRM_LOGIN) {
+    // The confirming login was answered (the phase is PH_INSTALL again): the repeater keeps the
+    // new image. Then its clock.
+    _st.confirmed = 1;
+    logEvent("confirm", "the install is confirmed (login try %u)", (unsigned)_st.confirm_tries);
+    _st.install_step = INS_SEND_TIME;
+    _st.time_tries = 0;
+    _next_window_ms = now;
+    save();
+    return;
+  }
+  if (step == INS_SEND_TIME) {
+    if (!windowDue() || !checkClockAndRoute()) {
+      return;
+    }
+    char command[24];
+    snprintf(command, sizeof(command), "time %lu", (unsigned long)_io.unixNow());
+    sendCliCommand(command);
+    _st.time_tries++;
+    _st.install_step = INS_WAIT_TIME;
     save();
     return;
   }
@@ -1830,21 +2005,24 @@ void OtaSender::tickInstall() {
   if (_win.open) {
     return;   // waiting for the reply
   }
+  if (step == INS_WAIT_TIME) {
+    tickClockReply();
+    return;
+  }
   if (step == INS_WAIT_REPLY) {
     if (_win.cli_answered) {
       _win.cli_answered = false;
       if (startsWith(_cli_reply, "OK") || startsWith(_cli_reply, "Err - already installing")) {
         _st.install_ok_seen = 1;
-        _st.install_step = INS_WAIT_REBOOT;
-        _st.install_next = INS_SEND_VER;
-        _install_wait_until_ms = now + INSTALL_REBOOT_WAIT_MS;
-        save();
+        startConfirm(_io.unixNow());
         return;
       }
       if (strstr(_cli_reply, "nothing complete staged") != NULL) {
-        // An earlier install ran and its answer was lost: log in (keeping the image on ESP32),
-        // then see what the repeater runs.
-        startInstallLogin(INS_SEND_VER);
+        // An earlier install ran and its answer was lost: confirm it at once (the repeater has
+        // had time to restart), then the clock and `ver`.
+        _st.install_ok_seen = 1;
+        uint32_t now_unix = _io.unixNow();
+        startConfirm(now_unix - CONFIRM_FIRST_DELAY_S);
         return;
       }
       stop(STOP_INSTALL_REFUSED);
