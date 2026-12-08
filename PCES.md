@@ -11,6 +11,18 @@ PCES is **native firmware, not a Lua app**. wadamesh deliberately keeps
 transmissions out of Lua: apps cannot log in to nodes or send them requests. The
 Lua SDK is unchanged.
 
+## Release pces_2 (T-Deck)
+
+pces_1 plus one change to the firmware updater; flashing and the dev-build tag work as for pces_1
+below.
+
+- **Codec 3.** The file checks accept codec 3, a detools sequential patch compressed with LZMA
+  (ESP32 repeaters on PCES v1.1.3 and later), as a delta: its full-image flag must be clear. Its
+  blocks are sent as they are, like any codec. A repeater that can't apply it answers MANIFEST
+  with "bad manifest", and the send stops before any blocks go.
+- **Tested** in the host tests only: a codec-3 file to a repeater that applies it, and to one
+  that refuses it. Not yet sent on air.
+
 ## Release pces_1 (T-Deck)
 
 A build of this fork for the LilyGo T-Deck only, tagged `pces_1`. It is wadamesh beta_106 with
