@@ -11,18 +11,6 @@ PCES is **native firmware, not a Lua app**. wadamesh deliberately keeps
 transmissions out of Lua: apps cannot log in to nodes or send them requests. The
 Lua SDK is unchanged.
 
-## Release pces_2 (T-Deck)
-
-pces_1 plus one change to the firmware updater; flashing and the dev-build tag work as for pces_1
-below.
-
-- **Codec 3.** The file checks accept codec 3, a detools sequential patch compressed with LZMA
-  (ESP32 repeaters on PCES v1.1.3 and later), as a delta: its full-image flag must be clear. Its
-  blocks are sent as they are, like any codec. A repeater that can't apply it answers MANIFEST
-  with "bad manifest", and the send stops before any blocks go.
-- **Tested** in the host tests only: a codec-3 file to a repeater that applies it, and to one
-  that refuses it. Not yet sent on air.
-
 ## Release pces_1 (T-Deck)
 
 A build of this fork for the LilyGo T-Deck only, tagged `pces_1`. It is wadamesh beta_106 with
@@ -39,11 +27,19 @@ PCES route finding and the PCES firmware updater added. It is not an official wa
     the SD card to one PCES repeater over the mesh, paced and never flooded; resumes after a
     restart of either end; install only on confirmation; **Abort on the repeater**; a session
     log in `/OTA/ota_log.csv`. See "Firmware update" below.
+    - After the install it confirms the new image itself with admin logins (an ESP32 repeater
+      keeps it only after one within the hour), with a toast when that worked or when nothing
+      answered; then it sets the repeater's clock and asks its version.
+    - Codec 3 deltas (detools sequential with LZMA, ESP32 repeaters on PCES v1.1.3 and later)
+      pass the file checks; a repeater that can't apply one refuses the manifest.
   - **Find best route** lists favourites only.
 - **Tested on air** (2026-12-07, a SenseCAP Solar repeater, direct and over one relay): updates
   both ways, power cycles of both ends mid-transfer, the default 6 windows an hour, a delta for
-  the wrong base image refused before staging, and an abort. Not tested: ESP32 repeaters, two or
-  more relays, and an answer arriving after its timeout (host tests only).
+  the wrong base image refused before staging, and an abort. Not tested on air: ESP32
+  repeaters, two or more relays, an answer arriving after its timeout, the confirming logins and
+  clock after the install, and codec 3 (host tests only).
+- **Rebuilt 2026-12-08** with the confirm step, the clock and codec 3. The tag moved to that
+  build; a session saved by the first build isn't resumed by it.
 
 ## Where it is
 
