@@ -172,6 +172,12 @@ static const uint8_t CONFIRM_TRIES = 13;
 // When confirming login number `index` (from 0) is due, in seconds after the OK.
 uint32_t confirmTryOffsetS(uint8_t index);
 
+struct OtaSenderState;
+// True when `ver` after the install named another version than the session's file: the install
+// failed or rolled back (an ESP32 repeater drops the rolled-back `.mota`, so a later `ota install`
+// also answers "nothing complete staged"). False when they match or can't be compared.
+bool installedVersionDiffers(const OtaSenderState& st);
+
 // What is kept across a restart of the sender (saved in NVS by the device). Plain old data.
 static const uint8_t STATE_VERSION = 2;
 static const uint32_t FILE_NAME_LEN = 64;
@@ -442,6 +448,7 @@ private:
   uint32_t _next_window_ms;
   uint32_t _install_wait_until_ms;
   uint8_t _cli_seq;
+  uint32_t _cli_run_ms;      // how long the repeater may take to run the current CLI command
   uint8_t _install_tries;    // logins or `ver` tried in the current install step
   bool _confirm_login;       // the login window is a confirming login after the install
   char _cli_prefix[4];
@@ -490,7 +497,8 @@ private:
   void beginLogin(OtaPhase after);
   void tickLogin();
   void tickInstall();
-  void sendCliCommand(const char* command);
+  // run_ms: how long the repeater may take to run the command, added to its timeout.
+  void sendCliCommand(const char* command, uint32_t run_ms);
 
   void afterInfo(const uint8_t* a, uint32_t len);
   void handleDataAnswer(const uint8_t* a, uint8_t rstate);
@@ -499,6 +507,7 @@ private:
   void startConfirm(uint32_t start_unix);
   void tickConfirmWait();
   void tickClockReply();
+  void logVersionCheck();
 
   uint32_t nextMissingBlock(uint32_t from) const;
   void setPresent(uint32_t block);

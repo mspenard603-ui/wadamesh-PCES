@@ -1174,6 +1174,10 @@ void otaRenderSession() {
   }
   if (s->phase() == pces_ota::PH_INSTALLED) {
     setInfoRow(card, TR("It reports"), st.installed_version);
+    if (pces_ota::installedVersionDiffers(st)) {
+      setNote(card, "That is not the file's version: the install failed or rolled back. Check `ota status` "
+                    "on the repeater.", SET_TONE_DANGER);
+    }
   }
   if (st.install_step != pces_ota::INS_NONE) {
     // "Installing" covers up to an hour: say which step it is on.

@@ -267,6 +267,7 @@ public:
   bool rep_pending_verify;
   uint32_t rep_clock;            // set by `time`
   bool drop_time_replies;
+  uint32_t install_reply_delay_ms;   // how long `ota install` takes to answer
 
   // What happened.
   int replay_drops;
@@ -296,7 +297,7 @@ public:
         rep_knows_us(false), rep_route_known(false), rep_admin_password_ok(true),
         rep_guest_only(false), rep_install_done(false), rep_fw_version(0x01120000),
         rep_boot_ms(60000), rep_up_at_ms(0), rep_pending_verify(false), rep_clock(0),
-        drop_time_replies(false),
+        drop_time_replies(false), install_reply_delay_ms(1500),
         replay_drops(0), floods(0), requests(0), fragments_sent(0), logins(0), seeds(0),
         cli_sent(0), force_flood_next(false), drop_next_answer(false), drop_cli_replies(false),
         tx_reports(true), tx_delay_ms(200), answer_delay_ms(800), login_delay_ms(1500) {
@@ -543,7 +544,11 @@ public:
     Delivery d;
     d.kind = 2;
     d.text = prefix + reply;
-    deliver(1500, d);
+    if (body == "ota install") {
+      deliver(install_reply_delay_ms, d);
+    } else {
+      deliver(1500, d);
+    }
     return r;
   }
 
@@ -1533,6 +1538,40 @@ static void testClockUnanswered() {
   CHECK(s.state().time_tries == 3);
 }
 
+// `ota install` on an ESP32 answers after the install's checks (about 8 s on a G3 or V3, 24 s on
+// an old V3): its timeout covers that, so the OK is taken in time and `ota install` isn't sent again.
+static void testSlowInstallAnswer() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  io.install_reply_delay_ms = 24000;
+  Mota m = makeMota(3 * 1024, 10, MOTA_CODEC_FULL, NULL, 1, false);
+  stageAndInstall(io, s, m);
+  runUntil(io, s, 3600000, PH_INSTALLED, PH_INSTALLED);
+  CHECK(s.phase() == PH_INSTALLED);
+  CHECK(io.cli_log.size() == 3);   // `ota install`, `time`, `ver`
+  CHECK(!io.logContains("late reply"));
+  CHECK(!installedVersionDiffers(s.state()));
+  CHECK(io.logContains("the version matches"));
+}
+
+// `ver` against the file's version.
+static void testVersionCompare() {
+  OtaSenderState st;
+  memset(&st, 0, sizeof(st));
+  st.fw_version = PCES_V1_1_0;
+  char expected[40];
+  formatFwVersion(st.fw_version, expected, sizeof(expected));
+  snprintf(st.installed_version, sizeof(st.installed_version), "%s (Build: 6 Dec 2026)", expected);
+  CHECK(!installedVersionDiffers(st));
+  snprintf(st.installed_version, sizeof(st.installed_version), "%s0 (Build: 6 Dec 2026)", expected);
+  CHECK(installedVersionDiffers(st));
+  snprintf(st.installed_version, sizeof(st.installed_version), "v1.18.0 (Build: 1 Dec 2026)");
+  CHECK(installedVersionDiffers(st));
+  st.installed_version[0] = '\0';
+  CHECK(!installedVersionDiffers(st));
+}
+
 // Paused while confirming: Resume goes on with the logins, counted from the OK as before.
 static void testConfirmResume() {
   SimIo io;
@@ -1767,6 +1806,8 @@ int main(int argc, char** argv) {
   testConfirmNeverAnswered();
   testClockUnanswered();
   testConfirmResume();
+  testSlowInstallAnswer();
+  testVersionCompare();
   testHoldFlag();
   testLossyWithReboots(1, 0.10, 0.25);
   testLossyWithReboots(2, 0.20, 0.35);

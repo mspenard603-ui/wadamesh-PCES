@@ -38,6 +38,9 @@ const uint32_t PATH_PACKET_LEN = 4;
 // A CLI command, and the extra time the repeater may take to run it.
 const uint32_t CLI_REQUEST_LEN = 20;
 const uint32_t CLI_EXTRA_MS = 8000;
+// `ota install` checks every staged block and, on ESP32, decodes and hashes the whole image before
+// it answers: about 8 s on a Station G3 or Heltec V3 (24 s on a V3 before PCES v1.1.5, at 80 MHz).
+const uint32_t INSTALL_RUN_MS = 30000;
 
 // Answer lengths after the tag.
 const uint32_t ANSWER_HEADER = 3;
@@ -197,6 +200,24 @@ uint32_t confirmTryOffsetS(uint8_t index) {
   return fast_end + CONFIRM_SLOW_GAP_S * (index - (CONFIRM_FAST_TRIES - 1));
 }
 
+bool installedVersionDiffers(const OtaSenderState& st) {
+  // Only PCES version numbers have a text to compare with (see formatFwVersion).
+  bool pces_layout = (st.fw_version >> 28) != 0;
+  if (!pces_layout || st.installed_version[0] == '\0') {
+    return false;
+  }
+  char expected[40];
+  formatFwVersion(st.fw_version, expected, sizeof(expected));
+  size_t n = strlen(expected);
+  if (strncmp(st.installed_version, expected, n) != 0) {
+    return true;
+  }
+  // "v1.18.0-pces_v1.1.1" must not pass for "v1.18.0-pces_v1.1.10".
+  char next = st.installed_version[n];
+  bool longer_number = (next >= '0' && next <= '9') || next == '.';
+  return longer_number;
+}
+
 const char* phaseText(OtaPhase p) {
   switch (p) {
     case PH_NONE: return "No session";
@@ -272,6 +293,7 @@ OtaSender::OtaSender(OtaSenderIo& io)
       _next_window_ms(0),
       _install_wait_until_ms(0),
       _cli_seq(0),
+      _cli_run_ms(CLI_EXTRA_MS),
       _install_tries(0),
       _confirm_login(false) {
   memset(&_st, 0, sizeof(_st));
@@ -620,7 +642,7 @@ uint32_t OtaSender::loginTimeoutMs() {
 
 // A CLI command's timeout: the repeater may take a while to run it.
 uint32_t OtaSender::cliTimeoutMs() {
-  return answerTimeoutMs(CLI_REQUEST_LEN) + CLI_EXTRA_MS;
+  return answerTimeoutMs(CLI_REQUEST_LEN) + _cli_run_ms;
 }
 
 uint32_t OtaSender::secondsToNextWindow() {
@@ -1765,8 +1787,9 @@ void OtaSender::tickLogin() {
 
 // ---- install ------------------------------------------------------------------------------------
 
-void OtaSender::sendCliCommand(const char* command) {
+void OtaSender::sendCliCommand(const char* command, uint32_t run_ms) {
   openWindow(WK_CLI, 0);
+  _cli_run_ms = run_ms;
   // A two-character prefix and '|': the repeater echoes it, so the reply can be told apart.
   _cli_seq = (uint8_t)((_cli_seq + 1) % 10);
   _cli_prefix[0] = 'o';
@@ -1857,6 +1880,7 @@ void OtaSender::useLateCliReply() {
     _st.installed_version[keep] = '\0';
     _st.install_step = INS_NONE;
     logEvent("cli", "late reply used: the version");
+    logVersionCheck();
     setPhase(PH_INSTALLED);
   }
 }
@@ -1908,6 +1932,17 @@ void OtaSender::tickConfirmWait() {
   _next_window_ms = _io.nowMs();
   beginLogin(PH_INSTALL);
   _confirm_login = true;
+}
+
+// Compares `ver` with the session's version, as the spec asks, and logs what it found.
+void OtaSender::logVersionCheck() {
+  char expected[40];
+  formatFwVersion(_st.fw_version, expected, sizeof(expected));
+  if (installedVersionDiffers(_st)) {
+    logEvent("install", "it runs another version than the file's %s: check `ota status`", expected);
+  } else {
+    logEvent("install", "the version matches the file's (%s)", expected);
+  }
 }
 
 // The reply to `time <unix>`, or none.
@@ -1980,7 +2015,7 @@ void OtaSender::tickInstall() {
     }
     char command[24];
     snprintf(command, sizeof(command), "time %lu", (unsigned long)_io.unixNow());
-    sendCliCommand(command);
+    sendCliCommand(command, CLI_EXTRA_MS);
     _st.time_tries++;
     _st.install_step = INS_WAIT_TIME;
     save();
@@ -1991,11 +2026,11 @@ void OtaSender::tickInstall() {
       return;
     }
     if (step == INS_SEND) {
-      sendCliCommand("ota install");
+      sendCliCommand("ota install", INSTALL_RUN_MS);
       _st.install_sends++;
       _st.install_step = INS_WAIT_REPLY;
     } else {
-      sendCliCommand("ver");
+      sendCliCommand("ver", CLI_EXTRA_MS);
       _install_tries++;
       _st.install_step = INS_WAIT_VER;
     }
@@ -2057,6 +2092,7 @@ void OtaSender::tickInstall() {
       memcpy(_st.installed_version, _cli_reply, keep);
       _st.installed_version[keep] = '\0';
       _st.install_step = INS_NONE;
+      logVersionCheck();
       setPhase(PH_INSTALLED);
       return;
     }

@@ -354,7 +354,9 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
   last timestamp, budget and phase. After a restart it comes back **paused**. **Resume** checks the
   file again, logs in, and asks INFO, which says where the transfer stands.
 - **Install.** It is never automatic. When every block is staged, **Install vX.Y.Z...** shows the
-  version and asks to confirm, then sends `ota install`.
+  version and asks to confirm, then sends `ota install`. Its timeout allows 30 s for the repeater
+  to run it: an ESP32 repeater checks and decodes the whole image before it answers (about 8 s on
+  a Station G3 or Heltec V3; 24 s on a V3 before PCES v1.1.5).
   - On `OK`: it confirms the install itself, so nobody has to log in by hand. An ESP32 repeater
     boots a new image pending verify and keeps it only after an admin login over LoRa within the
     hour; CLI commands don't count. About 90 s after the `OK` it logs in as admin along P, with
@@ -365,7 +367,8 @@ repeater over the mesh, with no server and no Internet. It implements PCES-Firmw
     own advert relayed; the login does no harm then, nor on nRF52.
   - Then it sets the repeater's clock, `time <unix seconds>` (the restart can reset it): up to
     3 tries a minute apart. `clock cannot go backwards` is as good as set. With no answer the
-    screen says to send `clock sync` on it. Then `ver`.
+    screen says to send `clock sync` on it. Then `ver`, compared with the file's version: another
+    version means the install failed or rolled back, and the screen says to check `ota status`.
   - On no answer to `ota install`: it waits, logs in, and sends `ota install` again.
   - On `Err - nothing complete staged`: an earlier install ran; it confirms at once, then the clock
     and `ver`.
