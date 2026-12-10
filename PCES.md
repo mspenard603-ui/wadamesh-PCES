@@ -40,6 +40,9 @@ PCES route finding and the PCES firmware updater added. It is not an official wa
   clock after the install, and codec 3 (host tests only).
 - **Rebuilt 2026-12-08** with the confirm step, the clock and codec 3. The tag moved to that
   build; a session saved by the first build isn't resumed by it.
+- **Rebuilt 2026-12-10** for ESP32 repeaters (Station G3, Heltec V3): `ota install` allows 30 s
+  for the repeater's answer, and `ver` after the install is checked against the file's version
+  (another one means it failed or rolled back). Sessions saved by the 2026-12-08 build resume.
 
 ## Where it is
 
