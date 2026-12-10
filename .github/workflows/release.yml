@@ -11,6 +11,14 @@ name: release
 #   3. publishes the bins to wadamesh.com over SSH **iff** the VPS secrets are
 #      set — so the on-device update check + web flasher pick them up.
 #
+# PCES fork releases (any tag not starting with beta_, e.g. pces_v1.1.0):
+#   - the release text is release-notes/<tag>.md, and the run stops before
+#     building if that file is missing, so a release never gets a placeholder;
+#   - it is written to the release every run (new or existing), so the page
+#     always shows the committed notes and screenshots: edit the file, not
+#     the page;
+#   - the T-Deck only is built, and nothing goes to wadamesh.com.
+#
 # Safety: nothing sensitive lives in this file. The VPS host + deploy key are
 # GitHub Actions *secrets* (Settings -> Secrets and variables -> Actions):
 #   WADAMESH_VPS          user@host of the firmware VPS
@@ -62,6 +70,21 @@ jobs:
           [ -z "$TAG" ] && TAG="${GITHUB_REF_NAME}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Building release: $TAG"
+          case "$TAG" in
+            beta_*)
+              echo "kind=beta" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "kind=pces" >> "$GITHUB_OUTPUT"
+              NOTES="release-notes/$TAG.md"
+              if [ ! -s "$NOTES" ]; then
+                echo "::error::$NOTES is missing or empty. Commit the release notes (with the screenshots) first; the release text comes only from that file."
+                exit 1
+              fi
+              # A PCES fork release is for the T-Deck only.
+              echo "ENVS=LilyGo_TDeck_companion_radio_touch" >> "$GITHUB_ENV"
+              ;;
+          esac
       - name: Build both touch boards (tag embedded; Wi-Fi placeholder, no baked creds)
         env:
           TAG: ${{ steps.v.outputs.tag }}
@@ -93,15 +116,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.v.outputs.tag }}
+          KIND: ${{ steps.v.outputs.kind }}
         run: |
+          NOTES="release-notes/$TAG.md"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+            if [ "$KIND" = "pces" ]; then
+              # The committed notes replace whatever the page shows.
+              gh release edit "$TAG" --notes-file "$NOTES"
+            fi
+          elif [ "$KIND" = "pces" ]; then
+            gh release create "$TAG" dist/* --title "wadamesh $TAG" --notes-file "$NOTES"
           else
             gh release create "$TAG" dist/* --title "wadamesh $TAG" \
               --notes "Touch firmware **$TAG** for the LilyGo T-Deck and Heltec V4 + TFT. Built by CI from \`$GITHUB_SHA\`."
           fi
       - name: Publish to wadamesh.com (VPS) — skipped until VPS secrets are set
-        if: env.HAS_VPS == 'true'
+        # Official beta_ releases only: a fork build must never reach wadamesh.com's update channel.
+        if: env.HAS_VPS == 'true' && steps.v.outputs.kind == 'beta'
         env:
           VPS:      ${{ secrets.WADAMESH_VPS }}
           VPS_PATH: ${{ secrets.WADAMESH_VPS_PATH }}

@@ -11,38 +11,15 @@ PCES is **native firmware, not a Lua app**. wadamesh deliberately keeps
 transmissions out of Lua: apps cannot log in to nodes or send them requests. The
 Lua SDK is unchanged.
 
-## Release pces_1 (T-Deck)
+## Releases (T-Deck)
 
-A build of this fork for the LilyGo T-Deck only, tagged `pces_1`. It is wadamesh beta_106 with
-PCES route finding and the PCES firmware updater added. It is not an official wadamesh release.
-
-- **Tag.** The tag doesn't start with `beta_`, so the device treats the build as a dev build:
-  About doesn't offer to "update" to an official beta (which would remove PCES), and no build
-  pings or reports go to wadamesh's servers. To go back to official wadamesh, flash an official
-  build.
-- **Flashing.** `firmware.bin` at 0x10000, for example
-  `py -m esptool --chip esp32s3 --port COMx write_flash 0x10000 firmware.bin`.
-- **New in it.**
-  - **Firmware update** (PCES page, then **Firmware update**): sends a `.mota` from `/OTA` on
-    the SD card to one PCES repeater over the mesh, paced and never flooded; resumes after a
-    restart of either end; install only on confirmation; **Abort on the repeater**; a session
-    log in `/OTA/ota_log.csv`. See "Firmware update" below.
-    - After the install it confirms the new image itself with admin logins (an ESP32 repeater
-      keeps it only after one within the hour), with a toast when that worked or when nothing
-      answered; then it sets the repeater's clock and asks its version.
-    - Codec 3 deltas (detools sequential with LZMA, ESP32 repeaters on PCES v1.1.3 and later)
-      pass the file checks; a repeater that can't apply one refuses the manifest.
-  - **Find best route** lists favourites only.
-- **Tested on air** (2026-12-07, a SenseCAP Solar repeater, direct and over one relay): updates
-  both ways, power cycles of both ends mid-transfer, the default 6 windows an hour, a delta for
-  the wrong base image refused before staging, and an abort. Not tested on air: ESP32
-  repeaters, two or more relays, an answer arriving after its timeout, the confirming logins and
-  clock after the install, and codec 3 (host tests only).
-- **Rebuilt 2026-12-08** with the confirm step, the clock and codec 3. The tag moved to that
-  build; a session saved by the first build isn't resumed by it.
-- **Rebuilt 2026-12-10** for ESP32 repeaters (Station G3, Heltec V3): `ota install` allows 30 s
-  for the repeater's answer, and `ver` after the install is checked against the file's version
-  (another one means it failed or rolled back). Sessions saved by the 2026-12-08 build resume.
+Fork releases are tagged `pces_v<x.y.z>` (the current one is `pces_v1.1.0`) and are for the
+LilyGo T-Deck only. The release page's text, screenshots included, is
+`release-notes/<tag>.md`: the **release** action (Actions tab, Run workflow, the tag as input)
+builds the T-Deck, uploads the files, and writes that file to the release page every time it
+runs. It stops before building when the file is missing, and a fork tag never publishes to
+wadamesh.com. To change the release text, edit the file and run the action again: an edit made
+on the release page is overwritten by the next run.
 
 ## Where it is
 
