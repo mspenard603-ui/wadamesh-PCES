@@ -1555,6 +1555,21 @@ static void testSlowInstallAnswer() {
   CHECK(io.logContains("the version matches"));
 }
 
+// A release's delta name (71 characters) is kept whole in the saved session.
+static void testLongFileName() {
+  SimIo io;
+  OtaSender s(io);
+  io.sender = &s;
+  Mota m = makeMota(3 * 1024, 10, MOTA_CODEC_FULL, NULL, 1, false);
+  io.file = &m.bytes;
+  MotaInfo info;
+  CHECK(check(m.bytes, info) == MOTA_OK);
+  const char* name = "SenseCap_Solar_repeater-v1.18.0-pces_v1.1.0-to-v1.18.0-pces_v1.1.1.mota";
+  CHECK(strlen(name) < FILE_NAME_LEN);
+  CHECK(s.startNew(info, name, REPEATER_PUB, oneRelay(), 60));
+  CHECK(strcmp(s.state().file_name, name) == 0);
+}
+
 // `ver` against the file's version.
 static void testVersionCompare() {
   OtaSenderState st;
@@ -1808,6 +1823,7 @@ int main(int argc, char** argv) {
   testConfirmResume();
   testSlowInstallAnswer();
   testVersionCompare();
+  testLongFileName();
   testHoldFlag();
   testLossyWithReboots(1, 0.10, 0.25);
   testLossyWithReboots(2, 0.20, 0.35);

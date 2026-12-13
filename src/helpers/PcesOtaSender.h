@@ -179,8 +179,10 @@ struct OtaSenderState;
 bool installedVersionDiffers(const OtaSenderState& st);
 
 // What is kept across a restart of the sender (saved in NVS by the device). Plain old data.
-static const uint8_t STATE_VERSION = 2;
-static const uint32_t FILE_NAME_LEN = 64;
+static const uint8_t STATE_VERSION = 3;
+// A release's delta names run to 70-90 characters, e.g.
+// "SenseCap_Solar_repeater-v1.18.0-pces_v1.1.0-to-v1.18.0-pces_v1.1.1.mota".
+static const uint32_t FILE_NAME_LEN = 128;
 static const uint32_t VERSION_TEXT_LEN = 48;
 
 struct OtaSenderState {

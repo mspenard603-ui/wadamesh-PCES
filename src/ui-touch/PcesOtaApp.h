@@ -29,7 +29,8 @@ static constexpr uint32_t kOtaTickMs = 250;
 static constexpr uint32_t kOtaLabelRefreshMs = 1000;
 static constexpr int kOtaMaxFiles = 24;
 static constexpr int kOtaMaxRepeaters = 64;
-static constexpr int kOtaPathLen = 80;
+// "/OTA/" and the longest file name.
+static constexpr int kOtaPathLen = 8 + pces_ota::FILE_NAME_LEN;
 static constexpr int kOtaPasswordLen = 16;
 static const uint8_t kOtaBudgets[] = { 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60 };
 static constexpr int kOtaBudgetCount = sizeof(kOtaBudgets) / sizeof(kOtaBudgets[0]);
@@ -238,6 +239,7 @@ struct OtaApp {
   // Lists for the pickers.
   OtaFileEntry files[kOtaMaxFiles];
   int n_files;
+  int n_names_too_long;   // .mota files left out of the list: name too long
 
   // What the screen last showed, to rebuild it only on a change.
   uint32_t shown_signature;
@@ -588,6 +590,7 @@ void otaPickFileCb(lv_event_t* e) {
   }
   // List the .mota files in /OTA (made if missing).
   s_ota->n_files = 0;
+  s_ota->n_names_too_long = 0;
   SD.mkdir(kOtaDir);
   File dir = SD.open(kOtaDir);
   if (dir && dir.isDirectory()) {
@@ -602,11 +605,14 @@ void otaPickFileCb(lv_event_t* e) {
       }
       size_t len = strlen(base);
       bool is_mota = len > 5 && strcasecmp(base + len - 5, ".mota") == 0;
-      if (!f.isDirectory() && is_mota && len < pces_ota::FILE_NAME_LEN) {
+      bool fits = len < pces_ota::FILE_NAME_LEN;
+      if (!f.isDirectory() && is_mota && fits) {
         OtaFileEntry& fe = s_ota->files[s_ota->n_files];
         snprintf(fe.name, sizeof(fe.name), "%s", base);
         fe.size = (uint32_t)f.size();
         s_ota->n_files++;
+      } else if (!f.isDirectory() && is_mota) {
+        s_ota->n_names_too_long++;
       }
       f.close();
       f = dir.openNextFile();
@@ -966,12 +972,18 @@ void otaNewPage() {
 void otaRenderFilePicker() {
   lv_obj_t* card = setCardIn(s_ota_page, TR("Choose a .mota file"));
   setButton(card, UI_ICON_X, "Cancel", otaPickCancelCb);
+  if (s_ota->n_names_too_long > 0) {
+    char note[120];
+    snprintf(note, sizeof(note), TR("%d .mota file(s) not listed: the name is over %u characters. Rename it shorter."),
+             s_ota->n_names_too_long, (unsigned)(pces_ota::FILE_NAME_LEN - 1));
+    setNote(card, note, SET_TONE_DANGER);
+  }
   if (s_ota->n_files == 0) {
     setNote(card, "No .mota files in /OTA on the SD card. Copy them there (from a release's deltas folder, "
                   "or made with make_delta.py) and come back.");
     return;
   }
-  char buf[96];
+  char buf[pces_ota::FILE_NAME_LEN + 24];
   for (int i = 0; i < s_ota->n_files; i++) {
     snprintf(buf, sizeof(buf), "%s  (%u B)", s_ota->files[i].name, (unsigned)s_ota->files[i].size);
     setButton(card, UI_ICON_FILE_TEXT, buf, otaFileChosenCb, (void*)(intptr_t)i);
