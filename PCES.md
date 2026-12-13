@@ -13,8 +13,8 @@ Lua SDK is unchanged.
 
 ## Releases (T-Deck)
 
-Fork releases are tagged `pces_v<x.y.z>` (the current one is `pces_v1.1.0`) and are for the
-LilyGo T-Deck only. The release page's text, screenshots included, is
+Fork releases are for the LilyGo T-Deck only. They are tagged with any name that doesn't
+start with `beta_`: `pces_v1.1.0`, then `v1.18.0-pces_v1.1.1` (the current one). The release page's text, screenshots included, is
 `release-notes/<tag>.md`: the **release** action (Actions tab, Run workflow, the tag as input)
 builds the T-Deck, uploads the files, and writes that file to the release page every time it
 runs. It stops before building when the file is missing, and a fork tag never publishes to
