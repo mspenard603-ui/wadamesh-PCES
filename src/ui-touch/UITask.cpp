@@ -63272,6 +63272,30 @@ static void statusBarTapCb(lv_event_t* e) {
 // swipe detector calls lv_indev_wait_release mid-tap and drops the bar's CLICKED (the
 // same reason the chat back uses PRESSED) — that's why the reader's "‹" tap "did
 // nothing". This closes the reader on touch-down whenever it's the open page.
+// Back on an app page waits for the finger to lift, so a 3 s hold on the bar can take a
+// screenshot of the page instead (statusBarHoldCb). The wait polls the touch driver's live
+// state, not LVGL's events: the swipe detector's click-abort can drop the RELEASED and CLICKED
+// that would otherwise end it, which is why Back moved to PRESSED in the first place. A press
+// with no live finger behind it (a tap the driver already finished, the web mirror's pointer)
+// goes back on the first tick, as before.
+static constexpr uint32_t kSbBackPollMs = 30;
+static lv_timer_t* s_sb_back_timer = nullptr;
+static void (*s_sb_back_page_close)() = nullptr;   // the page the press began on
+
+static void sbBackWaitTimerCb(lv_timer_t*) {
+  const bool finger_down = heltecV4CapTouchGetLive(nullptr, nullptr);
+  if (finger_down && !s_sb_shot_done) return;   // still holding: maybe a screenshot
+  lv_timer_del(s_sb_back_timer);
+  s_sb_back_timer = nullptr;
+  void (*page_close)() = s_sb_back_page_close;
+  s_sb_back_page_close = nullptr;
+  if (s_sb_shot_done) return;                    // the hold took a screenshot: stay on the page
+  // The bar's own CLICKED may already have closed it; never close a page opened since.
+  if (!s_apppage_close || s_apppage_close != page_close) return;
+  s_apppage_close();
+  s_sb_back_ms = millis() | 1u;                  // swallow this tap's CLICKED, if it still comes
+}
+
 static void statusBarReaderBackCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_PRESSED) return;
   // Every full-screen tool page (Reader, Monitor, Spectrum, Discover, VNC, Remote, Advert, …) is
@@ -63284,7 +63308,15 @@ static void statusBarReaderBackCb(lv_event_t* e) {
   // then falls through every other branch to the control-center toggle at its end — so exiting any
   // app page by the "‹" also popped the dropdown open. Harmless while this was Reader-only, wrong
   // for every app page since beta_49.
-  if (s_apppage_close) { s_apppage_close(); s_sb_back_ms = millis() | 1u; return; }   // |1: 0 means "none"
+  //
+  // The close itself now waits for the finger to lift (sbBackWaitTimerCb), so a hold can take a
+  // screenshot; it still never depends on CLICKED arriving.
+  if (s_apppage_close) {
+    s_sb_back_page_close = s_apppage_close;
+    if (!s_sb_back_timer) s_sb_back_timer = lv_timer_create(sbBackWaitTimerCb, kSbBackPollMs, nullptr);
+    if (!s_sb_back_timer) { s_apppage_close(); s_sb_back_ms = millis() | 1u; }   // no timer: go back now
+    return;
+  }
   // A settings page's "‹ Title" on the two-row bar's second row (#833): the same
   // touch-down back, as the CLICKED alone did not take it there.
   if (s_settings_sheet && s_statusbar_tall && sbTwoRow()) {
